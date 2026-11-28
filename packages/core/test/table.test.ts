@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   addTableRow,
+  planTablePages,
+  tablePageItem,
+  continuedTable,
+  fillRowHeights,
+  tableFootMargin,
+  filledTable,
+  type TablePageLayout,
   applyRowRemoval,
   cellId,
   cellName,
@@ -360,5 +367,153 @@ describe('table names', () => {
     expect(tableFromStored(stored, 1).name).toBe('Table 2')
     // And leaves a name that is already there alone.
     expect(tableFromStored(makeTable(), 1).name).toBe('Change orders')
+  })
+})
+
+describe('planTablePages', () => {
+  // A 22-row table: header + 20 items + footer on its last page, 21 items on any other.
+  const g703 = { rows: 22, header: true, footer: true }
+  const counts = (items: number, layout: TablePageLayout = g703) => planTablePages(items, layout).map((p) => p.count)
+
+  it('keeps a table that fits on one page, laid out as before', () => {
+    const [page] = planTablePages(20, g703)
+    expect(planTablePages(20, g703)).toHaveLength(1)
+    expect(page!.rows[0]).toBe('header')
+    expect(page!.rows[20]).toBe('item')
+    expect(page!.rows[21]).toBe('footer')
+  })
+
+  it('puts the footer right after the items on one page', () => {
+    const [page] = planTablePages(5, g703)
+    expect(page!.rows.slice(0, 7)).toEqual(['header', 'item', 'item', 'item', 'item', 'item', 'footer'])
+  })
+
+  it('never leaves the total alone: one more item than fits moves a row down with it', () => {
+    const pages = planTablePages(21, g703)
+    expect(pages.map((p) => p.count)).toEqual([20, 1])
+    expect(pages[1]!.rows.slice(0, 3)).toEqual(['header', 'item', 'footer'])
+  })
+
+  it('never prints a page without items, and prints every item once', () => {
+    for (let items = 0; items <= 200; items++) {
+      const pages = planTablePages(items, g703)
+      const total = pages.reduce((n, p) => n + p.count, 0)
+      if (pages.length > 1) {
+        expect(total).toBe(items)
+        expect(pages.every((p) => p.count >= 1)).toBe(true)
+        expect(pages.slice(0, -1).every((p) => !p.rows.includes('footer'))).toBe(true)
+        expect(pages.at(-1)!.rows.filter((r) => r === 'footer')).toHaveLength(1)
+        pages.forEach((p, i) => i > 0 && expect(p.first).toBe(pages[i - 1]!.first + pages[i - 1]!.count))
+      }
+      pages.forEach((p) => expect(p.rows).toHaveLength(22))
+    }
+  })
+
+  it('spreads 50 items as 21, 21, 8 + total', () => {
+    expect(counts(50)).toEqual([21, 21, 8])
+    expect(counts(42)).toEqual([21, 20, 1])
+  })
+
+  it('carries the running total forward at the foot of each page and opens the next with it', () => {
+    const pages = planTablePages(45, { ...g703, carryForward: true })
+    expect(pages.map((p) => p.count)).toEqual([20, 19, 6])
+    expect(pages[0]!.rows.at(-1)).toBe('carried')
+    expect(pages[1]!.rows.slice(0, 2)).toEqual(['header', 'carried'])
+    expect(pages[1]!.rows.at(-1)).toBe('carried')
+    expect(pages[2]!.rows.slice(0, 2)).toEqual(['header', 'carried'])
+    expect(pages[2]!.rows).toContain('footer')
+  })
+
+  it('puts the footer on the last row when asked', () => {
+    const pages = planTablePages(30, { ...g703, footerAtBottom: true })
+    expect(pages.at(-1)!.rows.at(-1)).toBe('footer')
+  })
+
+  it('a data-file table with no header or footer just splits into pages of rows', () => {
+    expect(counts(25, { rows: 10 })).toEqual([10, 10, 5])
+  })
+
+  it('gives up only on a table whose own page cannot hold an item', () => {
+    expect(planTablePages(10, { rows: 1, header: true, footer: true })).toHaveLength(1)
+  })
+
+  it('never drops items because a continued page was sized too small', () => {
+    // Header + footer + carry rows on each page, and copies sized to 2 rows.
+    const pages = planTablePages(10, { rows: 7, header: true, footer: true, carryForward: true, continuationRows: 2 })
+    expect(pages.reduce((n, p) => n + p.count, 0)).toBe(10)
+    expect(pages.length).toBeGreaterThan(1)
+  })
+
+  it('tells which item a row prints', () => {
+    const [, second] = planTablePages(25, g703)
+    expect(tablePageItem(second!, 0)).toBeNull()
+    // 21 items on the first page, so the second opens with item 21.
+    expect(tablePageItem(second!, 1)).toBe(21)
+    expect(tablePageItem(second!, 4)).toBe(24)
+    expect(tablePageItem(second!, 5)).toBeNull()
+  })
+})
+
+describe('filling pages', () => {
+  const table = { x: 40, y: 500, rowHeights: [20, 20, 20] }
+  it('fills its own page down to the foot, rows as tall as its body rows', () => {
+    expect(filledTable(table).rowHeights).toHaveLength(23) // (500 - 36) / 20
+  })
+  it('fills only down to where it was sized on its own page', () => {
+    expect(filledTable({ ...table, fillBottom: 400 }).rowHeights).toHaveLength(5)
+  })
+  it('keeps the header row its own height', () => {
+    const heights = fillRowHeights([30, 20, 20], 500, 36, true)
+    expect(heights[0]).toBe(30)
+    expect(heights).toHaveLength(1 + Math.floor((500 - 36 - 30) / 20))
+  })
+  it('fills each continued page down the page, from where it sits on its own page', () => {
+    const copy = continuedTable(table, 1)
+    expect(copy.y).toBe(500)
+    expect(copy.rowHeights).toHaveLength(23)
+  })
+  it('places and sizes each continued page on its own', () => {
+    const moved = { ...table, continuedBoxes: [null, { x: 60, y: 700, bottom: 300 }] }
+    expect(continuedTable(moved, 1).y).toBe(500)
+    const second = continuedTable(moved, 2)
+    expect([second.x, second.y]).toEqual([60, 700])
+    expect(second.rowHeights).toHaveLength(20) // (700 - 300) / 20
+  })
+  it('gives a continued page its own row height', () => {
+    const own = continuedTable({ ...table, continuedBoxes: [{ rowHeight: 40 }] }, 1)
+    expect(own.rowHeights.every((h) => h === 40)).toBe(true)
+    expect(own.rowHeights).toHaveLength(11) // (500 - 36) / 40
+  })
+  it('plans a different number of rows on each continued page', () => {
+    // 3 on its own page, then 5, then 10 on every page after.
+    const pages = planTablePages(30, { rows: 3, continuationRows: (page) => (page === 1 ? 5 : 10) })
+    expect(pages.map((p) => p.count)).toEqual([3, 5, 10, 10, 2])
+  })
+})
+
+describe('audit fixes', () => {
+  it('a row count that is not a number never hangs the planner', () => {
+    const pages = planTablePages(30, { rows: 5, continuationRows: () => Number.NaN })
+    expect(pages.reduce((n, p) => n + p.count, 0)).toBe(30)
+  })
+  it('one item stays on one page with its total', () => {
+    expect(planTablePages(1, { rows: 2, header: true, footer: true })).toHaveLength(1)
+  })
+  it('a bottom set on a continued page wins over the margin', () => {
+    const t = { x: 40, y: 500, rowHeights: [20], continuedBoxes: [{ bottom: 100 }] }
+    expect(continuedTable(t, 1, false, 300).rowHeights).toHaveLength(20)
+  })
+  it('pages that only exist for longer data sit where the default says', () => {
+    const t = { x: 40, y: 500, rowHeights: [20], continuedDefault: { x: 60, y: 600 } }
+    expect([continuedTable(t, 3).x, continuedTable(t, 3).y]).toEqual([60, 600])
+  })
+  it('a box set far off the page lays out a bounded number of rows', () => {
+    const t = { x: 40, y: 500, rowHeights: [20], continuedBoxes: [{ y: 2e6 }] }
+    expect(continuedTable(t, 1).rowHeights.length).toBeLessThanOrEqual(500)
+  })
+  it('stops above another table below it', () => {
+    const items = { id: 'a', page: 0, x: 40, y: 500, rowHeights: [20], columns: [{ key: 'k', name: 'K', width: 100 }] }
+    const totals = { id: 'b', page: 0, x: 40, y: 300, columns: [{ key: 'k', name: 'K', width: 100 }] }
+    expect(tableFootMargin(items, [], undefined, [totals])).toBe(304)
   })
 })

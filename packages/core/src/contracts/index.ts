@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { defaultTableName, uniqueTableName } from '../index.js'
+import { SHOW_ON, TABLE_OVERFLOWS, defaultTableName, uniqueTableName } from '../index.js'
 import type { FileId, StoredFile, StoredTable, TableStyle, TemplateLayout, TemplateSlot, TemplateValues } from '../index.js'
 
 /**
@@ -54,6 +54,8 @@ export const templateSlotSchema = z.object({
   paddingTop: z.number().min(0).optional(),
   /** Both at once; still read so files saved before the two existed still open. */
   padding: z.number().min(0).optional(),
+  /** Which copies of its page the box prints on when a table there continues; every copy when absent. */
+  showOn: z.enum(SHOW_ON).optional(),
 }) satisfies z.ZodType<TemplateSlot>
 
 /** The typography every cell of a table shares. */
@@ -98,6 +100,26 @@ export const templateTableSchema = z.object({
   })).min(1),
   rowHeights: z.array(z.number().positive()).min(1),
   style: tableStyleSchema,
+  /** Rows of data past the last row: left off when absent, or printed on copies of the page. */
+  overflow: z.enum(TABLE_OVERFLOWS).optional(),
+  /** How low a table that continues fills its own page, when sized there. */
+  fillBottom: z.number().min(0).optional(),
+  /** Where it sits on continued pages with no place of their own. */
+  continuedDefault: z.object({
+    x: z.number().optional(),
+    y: z.number().optional(),
+    bottom: z.number().min(0).optional(),
+    rowHeight: z.number().positive().optional(),
+  }).optional(),
+  /** Where it sits on each page it continues onto, when moved or sized there. */
+  continuedBoxes: z.array(
+    z.object({
+      x: z.number().optional(),
+      y: z.number().optional(),
+      bottom: z.number().min(0).optional(),
+      rowHeight: z.number().positive().optional(),
+    }).nullable(),
+  ).optional(),
   // StoredTable, not TemplateTable: this is the shape on the wire, which
   // may predate names. templateLayoutSchema is where one is put on.
 }) satisfies z.ZodType<StoredTable>

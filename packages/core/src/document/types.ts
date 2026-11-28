@@ -66,7 +66,18 @@ export type Slot = {
    * without ligatures -- see `SPACED_TEXT_FEATURES` in layout/metrics.ts.
    */
   letterSpacing?: number
+  /**
+   * Which copies of its page the box prints on when a table on that page
+   * continues onto extra pages (see `planPages`): every copy (absent, so an
+   * application number repeats), only the first, or only the last (a grand
+   * total, a signature). On a page that is never copied it makes no
+   * difference.
+   */
+  showOn?: ShowOn
 }
+
+export const SHOW_ON = ['every', 'first', 'last'] as const
+export type ShowOn = (typeof SHOW_ON)[number]
 
 export type EditorDocument = {
   id: string

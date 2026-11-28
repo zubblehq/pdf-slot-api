@@ -1,15 +1,16 @@
 import {
+  PDFArray,
   PDFBool,
   PDFDict,
   PDFDocument,
   PDFHexString,
   PDFName,
+  PDFPage,
   PDFRef,
   PDFStream,
   PDFString,
   degrees,
   rgb,
-  type PDFPage,
 } from '@cantoo/pdf-lib'
 // fontkit@2.0.4's ESM build has no default export; its named exports
 // (`create`, notably) satisfy @cantoo/pdf-lib's structural `Fontkit`
@@ -67,16 +68,105 @@ export async function readSourceStamp(bytes: Uint8Array): Promise<string | null>
  */
 export async function renderPdf(
   doc: EditorDocument, slots: Slot[], fonts: FontBytes,
+  options: RenderOptions = {},
 ): Promise<Uint8Array> {
   const pdf = await PDFDocument.load(doc.source)
   // A whole-file rewrite has no history to keep: drop the stripped streams
   // from the context too, or save() would still write them as orphans.
+  // Unlinked from every page first and only then deleted: copies of a
+  // page (a table that continued) share its streams, and a stream deleted
+  // while a later page still lists it would no longer be recognised there.
+  const stripped = new Set<PDFRef>()
   for (const page of pdf.getPages()) {
-    for (const ref of stripSlotStreams(pdf, page)) pdf.context.delete(ref)
+    for (const ref of stripSlotStreams(pdf, page)) stripped.add(ref)
   }
+  for (const ref of stripped) pdf.context.delete(ref)
+  if (options.pageOrder) arrangePages(pdf, options.pageOrder)
   await drawSlots(pdf, slots, fonts)
   stampSource(pdf, doc.id)
   return finish(pdf, (p) => p.save({ useObjectStreams: false }))
+}
+
+export type RenderOptions = {
+  /**
+   * The source page each output page prints from, in order (`PagePlan`'s
+   * `pageOrder`): how a table that continues gets the copies of its page.
+   * Each source page must appear at least once and in order; a page listed
+   * more than once is copied. Slots' `page` then counts output pages.
+   * Absent: every page once, as it is.
+   */
+  pageOrder?: readonly number[]
+}
+
+/**
+ * The source PDF with its pages arranged as `pageOrder` says: the bytes a
+ * render with that order draws on. For a consumer that paints onto the
+ * pages itself before handing them to `renderPdf` (the editor's
+ * backgrounds), so its boxes land on the copies too.
+ */
+export async function arrangePdfPages(source: Uint8Array, pageOrder: readonly number[]): Promise<Uint8Array> {
+  const pdf = await PDFDocument.load(source)
+  arrangePages(pdf, pageOrder)
+  return finish(pdf, (p) => p.save({ useObjectStreams: false }))
+}
+
+/**
+ * A second page drawing exactly what `page` draws, sharing its content and
+ * resources rather than duplicating them: a scanned form copied five
+ * times must not carry its scan five times. The copy gets a list of
+ * content streams of its own, so text drawn on it lands on it alone, and
+ * its links but not its form fields (see below).
+ */
+function copyPage(pdf: PDFDocument, page: PDFPage): PDFPage {
+  const node = page.node.clone()
+  // What the page inherits from the page tree (its size, crop, turn and
+  // resources) is set on the copy itself: it is filed under the root, not
+  // under the node the page inherits from.
+  for (const key of ['MediaBox', 'CropBox', 'Rotate', 'Resources'] as const) {
+    const value = page.node.getInheritableAttribute(PDFName.of(key))
+    if (value !== undefined && !node.get(PDFName.of(key))) node.set(PDFName.of(key), value)
+  }
+  const contents = page.node.Contents()
+  if (contents instanceof PDFArray) node.set(PDFName.of('Contents'), contents.clone())
+  node.delete(PDFName.of('Annots'))
+  const ref = pdf.context.register(node)
+  // Links come along, each a copy pointing at its new page. Form fields do
+  // not: a field has one value, and a widget on two pages would be a second
+  // field the form does not know about.
+  const annots = page.node.Annots()
+  if (annots) {
+    const links = pdf.context.obj([])
+    for (let i = 0; i < annots.size(); i++) {
+      const annot = pdf.context.lookup(annots.get(i))
+      if (!(annot instanceof PDFDict) || annot.get(PDFName.of('Subtype')) !== PDFName.of('Link')) continue
+      const link = annot.clone(pdf.context)
+      link.set(PDFName.of('P'), ref)
+      links.push(pdf.context.register(link))
+    }
+    if (links.size() > 0) node.set(PDFName.of('Annots'), links)
+  }
+  return PDFPage.of(node, ref, pdf)
+}
+
+/** Copies pages in place so the document reads as `pageOrder`. */
+function arrangePages(pdf: PDFDocument, pageOrder: readonly number[]): void {
+  const count = pdf.getPageCount()
+  let expected = 0
+  for (const page of pageOrder) {
+    if (!Number.isInteger(page) || page < 0 || page >= count) {
+      throw new Error(`Page order names page ${page + 1}, which the PDF does not have.`)
+    }
+    if (page === expected) expected++
+    else if (page !== expected - 1) throw new Error('Page order must list every page once, in order, with copies straight after their page.')
+  }
+  if (expected !== count) throw new Error('Page order must list every page of the PDF.')
+  if (pageOrder.length === count) return
+
+  const originals = pdf.getPages()
+  for (let at = 0; at < pageOrder.length; at++) {
+    const page = pageOrder[at]!
+    if (at > 0 && pageOrder[at - 1] === page) pdf.insertPage(at, copyPage(pdf, originals[page]!))
+  }
 }
 
 /**

@@ -1,4 +1,4 @@
-import { createFontMetrics, describeUnsupportedCharacters, findUnsupportedSlots, normalizePdf, renderPdf, toSlots, type EditorDocument, type FontBytes, type FontId, type FontMetrics, type TemplateLayout } from '@pdf-slot/core'
+import { createFontMetrics, describeUnsupportedCharacters, findUnsupportedSlots, normalizePdf, recordPages, renderPdf, tableIdOfCell, toSlots, type EditorDocument, type FontBytes, type FontId, type FontMetrics, type TemplateLayout } from '@pdf-slot/core'
 import { JOB_BATCH_SIZE } from '@pdf-slot/core/contracts'
 import { FatalJobError } from './fatal.js'
 import { readAll } from '../blob/blobStore.js'
@@ -8,6 +8,23 @@ import { getJobItems, getJobRow, listDoneItemPaths, markItem, setJobStatus } fro
 import { getJobContext } from './context.js'
 import { itemFileName, itemPath, recordToValues, zipPath } from './records.js'
 import { zipStream } from './zip.js'
+
+/**
+ * What an error calls a box: its name, or for a table's cell the table's
+ * name and the column -- never a raw id, and never a row number that would
+ * only be the row on one continued page.
+ */
+function slotLabel(layout: TemplateLayout, slotId: string): string {
+  const id = slotId.replace(/@\d+$/, '')
+  const slot = layout.slots.find((s) => s.id === id)
+  if (slot) return slot.name
+  const tableId = tableIdOfCell(id)
+  const table = tableId ? layout.tables?.find((t) => t.id === tableId) : undefined
+  if (!table) return id
+  const key = id.slice(id.indexOf(':') + 1)
+  const column = table.columns.find((c) => c.key === key)
+  return column ? `${table.name}, column ${column.name}` : table.name
+}
 
 /** Metrics are parsed from the font bytes once per process, not once per PDF. */
 const metricsCache = new WeakMap<FontBytes, Record<FontId, FontMetrics>>()
@@ -58,15 +75,30 @@ export async function renderBatch(jobId: string, indices: number[]): Promise<voi
     // The record wins wherever it says anything; the template fills the
     // rest, which is nothing at all unless this job asked for it.
     const values = { ...template, ...recordToValues(layout, record) }
-    const slots = toSlots(layout, { fileId: layout.fileId, updatedAt: layout.updatedAt, values })
+    // A table set to continue prints the rows it has no room for on copies
+    // of its page; everything else stays exactly as it was.
+    let paged: ReturnType<typeof recordPages>
+    try {
+      paged = recordPages(
+        layout,
+        record,
+        toSlots(layout, { fileId: layout.fileId, updatedAt: layout.updatedAt, values }),
+        doc.pages.length,
+      )
+    } catch (err) {
+      // One record that cannot be laid out fails on its own, never the batch.
+      await markItem(ctx.db, jobId, index, { status: 'failed', error: err instanceof Error ? err.message : String(err) })
+      continue
+    }
+    const { plan, slots } = paged
     const unsupported = findUnsupportedSlots(slots, metrics)
     if (unsupported.length > 0) {
-      const names = unsupported.map((u) => `${layout.slots.find((s) => s.id === u.slotId)?.name ?? u.slotId}: ${describeUnsupportedCharacters(u.characters)}`)
+      const names = unsupported.map((u) => `${slotLabel(layout, u.slotId)}: ${describeUnsupportedCharacters(u.characters)}`)
       await markItem(ctx.db, jobId, index, { status: 'failed', error: `Characters the font cannot draw -- ${names.join('; ')}` })
       continue
     }
     try {
-      const bytes = await renderPdf(doc, slots, fonts)
+      const bytes = await renderPdf(doc, slots, fonts, { pageOrder: plan.pageOrder })
       await ctx.blobs.put(itemPath(jobId, index), bytes, 'application/pdf')
       await markItem(ctx.db, jobId, index, { status: 'done', pdfPath: itemPath(jobId, index) })
     } catch (err) {
