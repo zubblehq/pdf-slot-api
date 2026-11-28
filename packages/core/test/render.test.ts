@@ -226,3 +226,57 @@ test('rendering from a previous export replaces its text rather than drawing ove
   // With no slots the earlier text goes away entirely.
   expect(await markedStreamsPerPage(await renderPdf(fromExport, [], fonts))).toEqual([0])
 })
+
+test('a page order prints copies of a page, each with only its own text', async () => {
+  const doc = await blankDoc()
+  const bytes = await renderPdf(
+    doc,
+    [slot({ id: 'a', page: 0, text: 'First copy' }), slot({ id: 'b', page: 1, text: 'Second copy' }), slot({ id: 'c', page: 2, text: 'Third copy' })],
+    fonts,
+    { pageOrder: [0, 0, 0] },
+  )
+  const out = await PDFDocument.load(bytes)
+  expect(out.getPageCount()).toBe(3)
+  expect(await markedStreamsPerPage(bytes)).toEqual([1, 1, 1])
+  // Identical input, identical bytes -- copies included.
+  expect(await renderPdf(doc, [slot({ id: 'a', page: 0, text: 'First copy' })], fonts, { pageOrder: [0, 0] }))
+    .toEqual(await renderPdf(doc, [slot({ id: 'a', page: 0, text: 'First copy' })], fonts, { pageOrder: [0, 0] }))
+})
+
+test('a page order that skips or reorders pages is refused', async () => {
+  const doc = await blankDoc()
+  await expect(renderPdf(doc, [], fonts, { pageOrder: [] })).rejects.toThrow()
+  await expect(renderPdf(doc, [], fonts, { pageOrder: [1] })).rejects.toThrow()
+})
+
+test('a copied page keeps the size and turn it inherits from the page tree', async () => {
+  const d = await PDFDocument.create()
+  const page = d.addPage([300, 300])
+  page.setRotation(degrees(90))
+  // Move the size and turn up to the page tree, as many producers write them.
+  const { PDFName } = await import('@cantoo/pdf-lib')
+  const tree = d.catalog.Pages()
+  tree.set(PDFName.of('MediaBox'), page.node.get(PDFName.of('MediaBox'))!)
+  tree.set(PDFName.of('Rotate'), page.node.get(PDFName.of('Rotate'))!)
+  page.node.delete(PDFName.of('MediaBox'))
+  page.node.delete(PDFName.of('Rotate'))
+  const doc = await normalizePdf(await d.save(), 'inherit')
+  const bytes = await renderPdf(doc, [slot({ page: 1, text: 'copy' })], fonts, { pageOrder: [0, 0] })
+  const out = await PDFDocument.load(bytes)
+  expect(out.getPageCount()).toBe(2)
+  expect(out.getPage(1).getSize()).toEqual(out.getPage(0).getSize())
+  expect(out.getPage(1).getRotation().angle).toBe(out.getPage(0).getRotation().angle)
+})
+
+test('a copied page keeps its links, not its form fields', async () => {
+  const { PDFName } = await import('@cantoo/pdf-lib')
+  const d = await PDFDocument.create()
+  const page = d.addPage([300, 300])
+  const link = d.context.obj({ Type: 'Annot', Subtype: 'Link', Rect: [10, 10, 50, 50] })
+  const widget = d.context.obj({ Type: 'Annot', Subtype: 'Widget', Rect: [60, 60, 90, 90] })
+  page.node.set(PDFName.of('Annots'), d.context.obj([d.context.register(link), d.context.register(widget)]))
+  const doc = await normalizePdf(await d.save(), 'annots')
+  const out = await PDFDocument.load(await renderPdf(doc, [], fonts, { pageOrder: [0, 0] }))
+  expect(out.getPage(0).node.Annots()?.size()).toBe(2)
+  expect(out.getPage(1).node.Annots()?.size()).toBe(1)
+})

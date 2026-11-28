@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
-import { toLayout, toSlots, toValues, type TemplateLayout } from '../src/document/template.js'
+import { continueTables, outputPage, planPages, spreadSlots, toLayout, toSlots, toValues, type TemplateLayout } from '../src/document/template.js'
+import { recordPages, recordToValues } from '../src/document/records.js'
 import type { Slot } from '../src/document/types.js'
 import type { TemplateTable } from '../src/document/table.js'
 
@@ -78,4 +79,92 @@ test('layout -> slots -> layout round-trips with a table in it', () => {
 test('a layout saved before tables existed still opens', () => {
   const slots = toSlots({ fileId: 'f', slots: [{ ...slot({ id: 'x' }), name: 'A', order: 0, text: undefined as never }], updatedAt: 't' } as never)
   expect(slots).toHaveLength(1)
+})
+
+test('a page plan copies a page and moves the pages after it down', () => {
+  const plan = planPages(3, { 1: 3 })
+  expect(plan.pageOrder).toEqual([0, 1, 1, 1, 2])
+  expect(outputPage(plan, 2)).toBe(4)
+  expect(outputPage(plan, 1, 2)).toBe(3)
+})
+
+test('boxes follow their showOn onto the copies', () => {
+  const base = { x: 0, y: 0, width: 10, text: 'x', fontId: 'sans', size: 10, color: { r: 0, g: 0, b: 0 }, align: 'left', lineHeight: 1.2 } as const
+  const slots: Slot[] = [
+    { ...base, id: 'every', page: 0 },
+    { ...base, id: 'first', page: 0, showOn: 'first' },
+    { ...base, id: 'last', page: 0, showOn: 'last' },
+    { ...base, id: 'after', page: 1 },
+  ]
+  const out = spreadSlots(slots, planPages(2, { 0: 3 }))
+  const where = (id: string) => out.filter((s) => s.id.split('@')[0] === id).map((s) => s.page)
+  expect(where('every')).toEqual([0, 1, 2])
+  expect(where('first')).toEqual([0])
+  expect(where('last')).toEqual([2])
+  expect(where('after')).toEqual([3])
+  expect(new Set(out.map((s) => s.id)).size).toBe(out.length)
+})
+
+test('a continuing table swaps its cells for each page, and only one per page continues', () => {
+  const layout = { fileId: 'f', slots: [], tables: [table], updatedAt: 't' }
+  const cells = toSlots(layout)
+  const page = (text: string) => cells.map((c) => ({ ...c, text }))
+  const { plan, slots } = continueTables(cells, 1, [{ table, pages: [page('a'), page('b')] }])
+  expect(plan.pageOrder).toEqual([0, 0])
+  expect(slots.filter((s) => s.page === 1).every((s) => s.text === 'b')).toBe(true)
+  expect(slots).toHaveLength(cells.length * 2)
+  // A second table on the same page does not fail the document: it keeps its first page only.
+  const other = { ...table, id: 'other' }
+  const otherCells = page('x').map((c) => ({ ...c, id: c.id.replace('t1#', 'other#') }))
+  const two = continueTables([...cells, ...otherCells], 1, [
+    { table, pages: [page('a'), page('b')] },
+    { table: other, pages: [otherCells, otherCells] },
+  ])
+  expect(two.plan.pageOrder).toEqual([0, 0])
+  expect(two.slots.filter((s) => s.id.startsWith('other#')).map((s) => s.page)).toEqual(otherCells.map(() => 0))
+})
+
+test('a record with more rows than a continuing table has prints them on copies of its page', () => {
+  const continuing = { ...table, overflow: 'continue' as const }
+  const layout: TemplateLayout = { fileId: 'f', slots: [], tables: [continuing], updatedAt: 't' }
+  const rows = continuing.rowHeights.length
+  const record = { [continuing.name]: Array.from({ length: rows * 2 + 1 }, (_, i) => ({ [continuing.columns[0]!.name]: `item ${i}` })) }
+  const filled = toSlots(layout, { fileId: 'f', updatedAt: 't', values: recordToValues(layout, record) })
+  const { plan, slots } = recordPages(layout, record, filled, 1)
+  // It fills its own page down to the foot: all five fit there.
+  expect(plan.pageOrder).toEqual([0])
+  const printed = slots.filter((s) => s.text.startsWith('item')).map((s) => s.text)
+  expect(printed).toHaveLength(rows * 2 + 1)
+  expect(printed.at(-1)).toBe(`item ${rows * 2}`)
+  // Not continuing: nothing changes.
+  const cut: TemplateLayout = { ...layout, tables: [table] }
+  expect(recordPages(cut, record, filled, 1).plan.pageOrder).toEqual([0])
+})
+
+test('every page fills down to just above a box below the table', () => {
+  const continuing = { ...table, overflow: 'continue' as const }
+  const below = { id: 'sig', name: 'Signature', order: 0, page: 0, x: 40, y: 400, width: 100, fontId: 'sans' as const, size: 10, color: { r: 0, g: 0, b: 0 }, align: 'left' as const, lineHeight: 1.2 }
+  const layout: TemplateLayout = { fileId: 'f', slots: [below], tables: [continuing], updatedAt: 't' }
+  const record = { [continuing.name]: Array.from({ length: 10 }, (_, i) => ({ 'No.': `item ${i}` })) }
+  const filled = toSlots(layout, { fileId: 'f', updatedAt: 't', values: recordToValues(layout, record) })
+  const { plan, slots } = recordPages(layout, record, filled, 1)
+  // Top at 500, 20pt rows, the box's top at 400: (500 - 404) / 20 = 4 rows a page. 4 + 4 + 2.
+  expect(plan.pageOrder).toEqual([0, 0, 0])
+  const cells = slots.filter((s) => s.text.startsWith('item'))
+  expect(cells).toHaveLength(10)
+  expect(cells.every((c) => c.y - (c.height ?? 0) >= 404 - 0.01)).toBe(true)
+  expect(slots.filter((s) => s.id.startsWith('sig')).map((s) => s.page)).toEqual([0, 1, 2])
+})
+
+test('a table under a continuing one stops it, and prints only on its own page', () => {
+  const items = { ...table, id: 'items', name: 'Items', overflow: 'continue' as const }
+  const totals = { ...table, id: 'totals', name: 'Totals', y: 300 }
+  const layout: TemplateLayout = { fileId: 'f', slots: [], tables: [items, totals], updatedAt: 't' }
+  const record = { Items: Array.from({ length: 30 }, (_, i) => ({ 'No.': `item ${i}` })) }
+  const filled = toSlots(layout, { fileId: 'f', updatedAt: 't', values: recordToValues(layout, record) })
+  const { plan, slots } = recordPages(layout, record, filled, 1)
+  expect(plan.pageOrder.length).toBeGreaterThan(1)
+  const itemCells = slots.filter((s) => s.id.startsWith('items#') && s.page === 0)
+  expect(itemCells.every((c) => c.y - (c.height ?? 0) >= 304 - 0.01)).toBe(true)
+  expect(new Set(slots.filter((s) => s.id.startsWith('totals#')).map((s) => s.page))).toEqual(new Set([0]))
 })

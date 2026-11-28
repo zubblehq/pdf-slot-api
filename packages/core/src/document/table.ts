@@ -74,6 +74,48 @@ export type TemplateTable = {
    */
   rowHeights: number[]
   style: TableStyle
+  /**
+   * What happens to rows of data the table has no room for: left off
+   * (absent or `'cut'`, how every table saved before this behaved), or
+   * printed on copies of the table's page (`'continue'`, see
+   * `planTablePages`).
+   */
+  overflow?: TableOverflow
+  /**
+   * A table that continues fills its page down to here (PDF points, the
+   * lowest its rows reach) on its own page, when the user has sized it;
+   * absent, down to the foot of the page, clear of any box below it.
+   */
+  fillBottom?: number
+  /**
+   * Where the table sits on each page it continues onto, when the user has
+   * moved or sized it there: the first continued page's at index 0, the
+   * next's at 1, and so on; a page with none sits where the table does on
+   * its own page and fills down the page. Its columns, typography and row
+   * height are always its own page's.
+   */
+  continuedBoxes?: (ContinuedBox | null)[]
+  /**
+   * Where the table sits on a continued page that has no place of its own
+   * (`continuedBoxes`): set when the table was moved or sized on its own
+   * page, so pages that only exist for longer data stay where the others
+   * were rather than following. Absent: where the table is on its own page.
+   */
+  continuedDefault?: ContinuedBox
+}
+
+/**
+ * A table's place on one page it continues onto: its left edge, its top,
+ * the lowest its rows reach, and its body rows' height there.
+ */
+export type ContinuedBox = { x?: number; y?: number; bottom?: number; rowHeight?: number }
+
+export const TABLE_OVERFLOWS = ['cut', 'continue'] as const
+export type TableOverflow = (typeof TABLE_OVERFLOWS)[number]
+
+/** Whether a table prints the rows it has no room for on extra pages. */
+export function tableContinues(table: Pick<TemplateTable, 'overflow'>): boolean {
+  return table.overflow === 'continue'
 }
 
 /**
@@ -406,4 +448,255 @@ export function uniqueTableName(wanted: string, taken: readonly string[]): strin
     const candidate = `${trimmed} ${n}`
     if (!taken.includes(candidate)) return candidate
   }
+}
+
+/**
+ * What one row of a table prints on one page: the column names, an item,
+ * the running total of the pages before (`carried`), the footer (totals),
+ * or nothing.
+ */
+export type TableRowKind = 'header' | 'item' | 'carried' | 'footer' | 'empty'
+
+/** The rows a table needs besides its items, and where its footer goes. */
+export type TablePageLayout = {
+  /** How many rows the table has on its own page. */
+  rows: number
+  /**
+   * How many rows it has on the pages after its own: one number for all of
+   * them, or the rows on the n-th continued page (1 the first); absent, as
+   * many as on its own.
+   */
+  continuationRows?: number | ((page: number) => number)
+  /** The first row of every page prints the column names. */
+  header?: boolean
+  /** The last page ends with a footer row (totals). */
+  footer?: boolean
+  /**
+   * Every page but the last ends with a row carrying the total so far
+   * forward, and every page but the first opens with it, under the header.
+   */
+  carryForward?: boolean
+  /** The footer prints on the table's last row rather than right after the last item. */
+  footerAtBottom?: boolean
+}
+
+/** One page of a table: the items it prints (`first` up to `first + count`) and what each row is. */
+export type TablePage = { first: number; count: number; rows: TableRowKind[] }
+
+/**
+ * How a table's items spread over pages when they do not fit on one.
+ *
+ * Every page prints at least one item, so no page is ever only headings,
+ * and the last page prints the footer together with the items left -- at
+ * least one -- so a total never stands alone. When the last page would
+ * have no room for its footer, the page before gives up rows until it
+ * does. The footer is a single row, so it can never be split.
+ *
+ * A table whose items fit -- or one too small to hold the rows it keeps
+ * for itself plus an item -- comes back as a single page, laid out the
+ * way a table that does not continue always has been: what does not fit
+ * is left off.
+ */
+export function planTablePages(items: number, layout: TablePageLayout): TablePage[] {
+  const header = layout.header ? 1 : 0
+  const footer = layout.footer ? 1 : 0
+  const carry = layout.carryForward ? 1 : 0
+  const rows = Number.isFinite(layout.rows) ? Math.min(MAX_PAGE_ROWS, Math.max(0, Math.floor(layout.rows))) : 0
+  // The fewest rows a continued page can work with: its header, its carried
+  // rows, its footer and one item -- a page sized smaller still gets those.
+  const least = header + 2 * carry + footer + 1
+  const asked = (page: number): number => {
+    const value = layout.continuationRows
+    const asked = value === undefined ? rows : typeof value === 'number' ? value : value(page)
+    // Never a row count that is not a number: it would never finish.
+    return Number.isFinite(asked) ? Math.min(MAX_PAGE_ROWS, Math.floor(asked)) : rows
+  }
+  const rowsAt = (page: number): number => (page === 0 ? rows : Math.max(least, asked(page)))
+
+  // Items a page holds: the first page has no carried row at its top, every
+  // page but the last keeps one at its foot, and only the last keeps the footer.
+  const room = (page: number, last: boolean) =>
+    rowsAt(page) - header - (page === 0 ? 0 : carry) - (last ? footer : carry)
+
+  const single = (): TablePage[] => {
+    const count = Math.max(0, Math.min(items, rows - header - footer))
+    return [{ first: 0, count, rows: pageRows(rows, header, false, count, footer, false, layout.footerAtBottom) }]
+  }
+  if (items <= room(0, true)) return single()
+  // Too small to continue: its own page needs a row for at least one item
+  // besides the ones it keeps for itself. A continued page sized smaller
+  // than it needs is given the least it needs, so the items still all print.
+  // A single item stays with its total on one page, never leaving it alone.
+  if (room(0, false) < 1 || items < 2) return single()
+
+  const pages: TablePage[] = []
+  let first = 0
+  for (let page = 0; ; page++) {
+    const left = items - first
+    if (page > 0 && left <= room(page, true)) {
+      pages.push({ first, count: left, rows: pageRows(rowsAt(page), header, carry > 0, left, footer, false, layout.footerAtBottom) })
+      return pages
+    }
+    // Not the last page: as many as fit, but always leave at least one
+    // for the page that carries the footer.
+    const count = Math.max(1, Math.min(room(page, false), left - 1))
+    pages.push({ first, count, rows: pageRows(rowsAt(page), header, page > 0 && carry > 0, count, 0, carry > 0, false) })
+    first += count
+  }
+}
+
+function pageRows(
+  rows: number,
+  header: number,
+  carriedIn: boolean,
+  items: number,
+  footer: number,
+  carriedOut: boolean,
+  footerAtBottom: boolean | undefined,
+): TableRowKind[] {
+  const kinds: TableRowKind[] = []
+  if (header) kinds.push('header')
+  if (carriedIn) kinds.push('carried')
+  for (let i = 0; i < items; i++) kinds.push('item')
+  const tail: TableRowKind[] = []
+  if (footer) tail.push('footer')
+  if (carriedOut) tail.push('carried')
+  // The carried-forward row sits at the foot of the box, like a total
+  // line; the footer too when asked, otherwise right after the items.
+  const atBottom = carriedOut || footerAtBottom
+  if (atBottom) while (kinds.length + tail.length < rows) kinds.push('empty')
+  kinds.push(...tail)
+  while (kinds.length < rows) kinds.push('empty')
+  return kinds.slice(0, rows)
+}
+
+/** The item a row prints on a page, or null for a row that prints none. */
+export function tablePageItem(page: TablePage, row: number): number | null {
+  if (page.rows[row] !== 'item') return null
+  let index = 0
+  for (let r = 0; r < row; r++) if (page.rows[r] === 'item') index++
+  return page.first + index
+}
+
+/** Space kept clear at the foot of a page a table continues onto, PDF points. */
+export const CONTINUATION_MARGIN = 36
+
+/** The most rows one page of a table is laid out with: past any real page, and a bound on the work. */
+export const MAX_PAGE_ROWS = 500
+
+/** Space kept between a table that grows and a box placed below it, PDF points. */
+const GROWTH_GAP = 4
+
+/**
+ * How far above the foot of the page a table may run: clear of the
+ * highest box placed below it (a signature, a total, notes) and of the top
+ * of any other table below it, or `CONTINUATION_MARGIN` with none there.
+ * Boxes and tables beside it do not count, nor the cells of tables (their
+ * table is what counts). `slots` may carry a `showOn`; pass only the boxes
+ * that print on the page being laid out.
+ */
+export function tableFootMargin(
+  table: Pick<TemplateTable, 'page' | 'x' | 'y' | 'rowHeights' | 'columns'> & Partial<Pick<TemplateTable, 'id'>>,
+  slots: readonly Pick<Slot, 'id' | 'page' | 'x' | 'y' | 'width'>[],
+  margin = CONTINUATION_MARGIN,
+  tables: readonly Pick<TemplateTable, 'id' | 'page' | 'x' | 'y' | 'columns'>[] = [],
+): number {
+  const bottom = table.y - table.rowHeights.reduce((total, h) => total + h, 0)
+  const left = table.x
+  const right = table.x + table.columns.reduce((total, c) => total + c.width, 0)
+  const beside = (x: number, width: number) => x >= right || x + width <= left
+  let limit = margin
+  for (const slot of slots) {
+    if (slot.page !== table.page || tableIdOfCell(slot.id) !== null) continue
+    if (slot.y > bottom + 0.5 || beside(slot.x, slot.width)) continue
+    limit = Math.max(limit, slot.y + GROWTH_GAP)
+  }
+  for (const other of tables) {
+    if (other.id === table.id || other.page !== table.page) continue
+    const width = other.columns.reduce((total, c) => total + c.width, 0)
+    if (other.y > bottom + 0.5 || beside(other.x, width)) continue
+    limit = Math.max(limit, other.y + GROWTH_GAP)
+  }
+  return limit
+}
+
+/** The height of a table's body rows: the row after the header, or its first row with none. */
+function bodyRowHeight(rowHeights: readonly number[], header: boolean): number {
+  return Math.max(MIN_ROW_MEASURE, rowHeights[header ? 1 : 0] ?? rowHeights[0] ?? MIN_ROW_MEASURE)
+}
+
+/**
+ * Row heights that fill a box from `top` down to `bottom`: the header row
+ * (when there is one) at its own height, then as many body rows as fit,
+ * each as tall as the table's body rows. At least the header and one row.
+ */
+export function fillRowHeights(
+  rowHeights: readonly number[],
+  top: number,
+  bottom: number,
+  header = false,
+): number[] {
+  const headerHeight = header ? (rowHeights[0] ?? 0) : 0
+  const body = bodyRowHeight(rowHeights, header)
+  const room = (top - bottom - headerHeight + 0.01) / body
+  // Bounded both ways: a box set above its own top still gets a row, and
+  // one set far past any page does not lay out rows without end.
+  const count = Math.min(MAX_PAGE_ROWS, Math.max(1, Number.isFinite(room) ? Math.floor(room) : 1))
+  return [...(header ? [headerHeight] : []), ...Array.from({ length: count }, () => body)]
+}
+
+/**
+ * A table that continues, on its own page: its rows, as tall as its body
+ * rows, fill down to where it was sized to (`fillBottom`) or, without that,
+ * to `margin` above the foot of the page -- never lower than the margin.
+ */
+export function filledTable<T extends Pick<TemplateTable, 'y' | 'rowHeights' | 'fillBottom'>>(
+  table: T,
+  header = false,
+  margin = CONTINUATION_MARGIN,
+): T {
+  const bottom = Math.max(margin, table.fillBottom ?? margin)
+  return { ...table, rowHeights: fillRowHeights(table.rowHeights, table.y, bottom, header) }
+}
+
+/**
+ * The table on its `copy`-th continued page (1 the first): where it was
+ * moved or sized there (`continuedBoxes`), else where it sits on its own
+ * page, filling down the page. Its columns, typography and row height are
+ * its own page's; never lower than `margin` above the foot of the page.
+ */
+export function continuedTable<
+  T extends Pick<TemplateTable, 'x' | 'y' | 'rowHeights' | 'continuedBoxes' | 'continuedDefault'>,
+>(table: T, copy: number, header = false, margin = CONTINUATION_MARGIN): T {
+  const own = table.continuedBoxes?.[copy - 1] ?? null
+  const box = own ?? table.continuedDefault ?? null
+  const x = box?.x ?? table.x
+  const y = box?.y ?? table.y
+  // A bottom set on this page is where it stops; without one it fills down
+  // to the margin (clear of boxes below it).
+  const bottom = box?.bottom !== undefined ? Math.max(0, box.bottom) : margin
+  // Its own row height there, when it was given one.
+  const rows = box?.rowHeight
+    ? header
+      ? [table.rowHeights[0] ?? box.rowHeight, box.rowHeight]
+      : [box.rowHeight]
+    : table.rowHeights
+  return { ...table, x, y, rowHeights: fillRowHeights(rows, y, bottom, header) }
+}
+
+/**
+ * How far above the foot of the page the table may run on its `copy`-th
+ * continued page: clear of the boxes that print there (not those shown on
+ * the first page only) and of other tables below where it sits on that page.
+ */
+export function continuedFootMargin(
+  table: Pick<TemplateTable, 'page' | 'x' | 'y' | 'rowHeights' | 'columns' | 'continuedBoxes' | 'continuedDefault'> &
+    Partial<Pick<TemplateTable, 'id'>>,
+  copy: number,
+  slots: readonly (Pick<Slot, 'id' | 'page' | 'x' | 'y' | 'width'> & Partial<Pick<Slot, 'showOn'>>)[],
+  tables: readonly Pick<TemplateTable, 'id' | 'page' | 'x' | 'y' | 'columns'>[] = [],
+): number {
+  const box = table.continuedBoxes?.[copy - 1] ?? table.continuedDefault ?? null
+  const placed = { ...table, x: box?.x ?? table.x, y: box?.y ?? table.y }
+  return tableFootMargin(placed, slots.filter((slot) => slot.showOn !== 'first'), CONTINUATION_MARGIN, tables)
 }

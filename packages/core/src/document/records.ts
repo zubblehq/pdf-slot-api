@@ -1,5 +1,6 @@
-import { tableCellValues } from './table'
-import type { TemplateLayout } from './template'
+import { continuedFootMargin, continuedTable, filledTable, planTablePages, tableFootMargin, tableCellValues, tableCells, tableContinues, tablePageItem } from './table'
+import { continueTables, type PagePlan, type TableRun, type TemplateLayout } from './template'
+import type { Slot } from './types'
 
 /**
  * One record of a data file: text under a slot's name, a list of rows
@@ -41,4 +42,54 @@ export function recordToValues(layout: TemplateLayout, record: DataRecord): Reco
     Object.assign(values, tableCellValues(table, rows).values)
   }
   return values
+}
+
+/**
+ * A record's boxes spread over the pages it needs: a table set to continue
+ * (`overflow: 'continue'`) whose rows do not fit prints the rest on copies
+ * of its page (see `planTablePages`), and the boxes around it follow their
+ * `showOn`. `slots` is the record already poured into the file
+ * (`recordToValues` then `toSlots`); a record with nothing to continue
+ * comes back as it is, on the pages it was.
+ *
+ * A table filled from a data file has no header or footer rows of its
+ * own: every row takes an item.
+ */
+export function recordPages(
+  layout: TemplateLayout,
+  record: DataRecord,
+  slots: readonly Slot[],
+  pageCount: number,
+): { plan: PagePlan; slots: Slot[] } {
+  const runs: TableRun[] = []
+  for (const table of layout.tables ?? []) {
+    if (!tableContinues(table)) continue
+    const rows = record[table.name]
+    if (!Array.isArray(rows)) continue
+    // Every page it prints on is filled down the page, clear of any box
+    // below the table: its own as sized there, each continued page as
+    // moved or sized there.
+    const others = layout.tables ?? []
+    const first = filledTable(table, false, tableFootMargin(table, slots, undefined, others))
+    const later = (copy: number) =>
+      continuedTable(table, copy, false, continuedFootMargin(table, copy, slots, others))
+    const pages = planTablePages(rows.length, {
+      rows: first.rowHeights.length,
+      continuationRows: (copy) => later(copy).rowHeights.length,
+    })
+    if (pages.length <= 1 && first.rowHeights.length === table.rowHeights.length) continue
+    runs.push({
+      table,
+      pages: pages.map((page, index) =>
+        tableCells(index === 0 ? first : later(index)).map((cell) => {
+          const [rowText = '', key = ''] = cell.id.slice(table.id.length + 1).split(':')
+          const item = tablePageItem(page, Number(rowText))
+          const column = table.columns.find((c) => c.key === key)
+          const text = item === null || !column ? '' : (rows[item]?.[column.name] ?? '')
+          return { ...cell, text }
+        }),
+      ),
+    })
+  }
+  return continueTables(slots, pageCount, runs)
 }
