@@ -24,6 +24,20 @@ describe('contracts', () => {
     expect(templateLayoutSchema.safeParse({ ...layout, updatedAt: 't' }).success).toBe(false)
   })
 
+  it('a field rides on its box: tick, date part, page number, a PNG or JPEG picture; nothing else', () => {
+    const layout = (field: unknown) => ({ fileId: hash, updatedAt: '2026-09-19T00:00:00.000Z', slots: [{ ...slot, field }] })
+    for (const field of [
+      { kind: 'tick' },
+      { kind: 'date', part: 'dayOrdinal', from: 's0' },
+      { kind: 'pageNumber', part: 'full' },
+      { kind: 'image', src: 'data:image/png;base64,AAAA' },
+      { kind: 'image' },
+    ]) expect(templateLayoutSchema.parse(layout(field)).slots[0]!.field).toEqual(field)
+    expect(templateLayoutSchema.safeParse(layout({ kind: 'image', src: 'https://x/y.png' })).success).toBe(false)
+    expect(templateLayoutSchema.safeParse(layout({ kind: 'date', part: 'week' })).success).toBe(false)
+    expect(templateLayoutSchema.safeParse(layout({ kind: 'barcode' })).success).toBe(false)
+  })
+
   it('letter spacing is optional, may be negative, and reaches a table style too', () => {
     const style = { fontId: 'sans', size: 10, color: { r: 0, g: 0, b: 0 }, align: 'left', lineHeight: 1.2, letterSpacing: 1.5 }
     const table = { id: 't1', name: 'T', page: 0, x: 0, y: 500, columns: [{ key: 'c', name: 'C', width: 40 }], rowHeights: [20], style }

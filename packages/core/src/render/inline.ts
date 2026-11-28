@@ -338,7 +338,7 @@ const upright = (m: Matrix) => Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6 &&
 // Fonts: just enough to place each glyph and tell an underscore
 // ---------------------------------------------------------------------------
 
-type Box = { x0: number; x1: number; y0: number; y1: number }
+export type Box = { x0: number; x1: number; y0: number; y1: number }
 type PageFont = {
   twoByte: boolean
   /** Advance, glyph units (1000 an em); null when it cannot be known. */
@@ -914,7 +914,13 @@ export type PlacedBox = {
   /** Where it goes among boxes written in at the same place (a table's cells, row by row); else by its left edge. */
   order?: number
 }
-export type InlineBox = PlacedBox & { font: PDFFont }
+/**
+ * A box's background, written in with its value: painted just before it,
+ * so it covers what the page drew there first and the value sits on it.
+ * `box` is in the space the page is shown in, as a slot's `x`/`y` are.
+ */
+export type InlineFill = { box: Box; color: { r: number; g: number; b: number } }
+export type InlineBox = PlacedBox & { font: PDFFont; fill?: InlineFill }
 
 type Insert = { box: PlacedBox; at: number }
 
@@ -930,7 +936,7 @@ type Plan = {
 
 const key = (g: { part: number; byte: number }) => `${g.part}:${g.byte}`
 
-function planBoxes(text: PageText, boxes: PlacedBox[], tables: PlacedBox[][] = []): Plan {
+function planBoxes(text: PageText, boxes: PlacedBox[], tables: PlacedBox[][] = [], later: Box[] = []): Plan {
   const plan: Plan = { removed: new Map(), inserts: new Map(), outside: new Map(), shapes: [], placed: new Set() }
   const showOf = new Map(text.shows.map((s) => [s.index, s]))
   const order = new Map(text.glyphs.map((g, k) => [g, k]))
@@ -942,16 +948,30 @@ function planBoxes(text: PageText, boxes: PlacedBox[], tables: PlacedBox[][] = [
   // `text.glyphs`). A rule (an underline drawn as a thin fill, or an
   // underscore) touching a value's descenders hides nothing.
   type Covers = { lastPaint: number; glyphs: number[] }
-  const coversOf = (inked: Box[]): Covers => {
+  // `later` is what the caller paints over the whole page afterwards
+  // (backgrounds, pictures): a box under one of them shows nowhere, so it
+  // never goes in -- except under its own background, which it carries.
+  const carried = (box: PlacedBox) => (box as InlineBox).fill
+  // `whole`: for a background, which hides everything under it -- a thin
+  // rule or an underscore drawn after it would show on it, where painted
+  // over the page it covered them.
+  const coversOf = (inked: Box[], own?: InlineFill, whole = false): Covers => {
     let lastPaint = -1
+    // Less the half point a neighbour's background reaches under the next
+    // (sealPaints), which a table's cells, written in row by row, draw in
+    // the order they were painted.
+    const seamless = (p: Box): Box => ({ x0: p.x0 + 0.6, x1: p.x1 - 0.6, y0: p.y0 + 0.6, y1: p.y1 - 0.6 })
+    if (later.some((p) => p !== own?.box && Math.min(p.x1 - p.x0, p.y1 - p.y0) > 1.5 && inked.some((b) => overlaps(seamless(p), b)))) {
+      lastPaint = Infinity
+    }
     for (const paint of text.paints) {
-      if (!paint.boxes || paint.boxes.some((p) => Math.min(p.x1 - p.x0, p.y1 - p.y0) > 1.5 && inked.some((b) => overlaps(p, b)))) {
+      if (!paint.boxes || paint.boxes.some((p) => (whole || Math.min(p.x1 - p.x0, p.y1 - p.y0) > 1.5) && inked.some((b) => overlaps(p, b)))) {
         lastPaint = Math.max(lastPaint, paint.index)
       }
     }
     const glyphs: number[] = []
     text.glyphs.forEach((g, k) => {
-      if (g.underscore) return
+      if (g.underscore && !whole) return
       const ink = { x0: g.x0, x1: g.x1, y0: g.baseline - g.size * 0.2, y1: g.baseline + g.size * 0.75 }
       if (inked.some((b) => overlaps(ink, b))) glyphs.push(k)
     })
@@ -997,9 +1017,45 @@ function planBoxes(text: PageText, boxes: PlacedBox[], tables: PlacedBox[][] = [
     }
     return null
   }
-  const insert = (show: ShowOp, before: PageGlyph | null, box: PlacedBox, inked: Box[]): boolean => {
-    const covers = coversOf(inked)
-    if (inText(show, before, inked, covers)) {
+  // A background must show whole from where it goes in, as it did painted
+  // over the page; its edge, where a neighbour's reaches 0.5 under it, is
+  // left out of that.
+  const backgroundInk = (fill: InlineFill): Box => ({
+    x0: fill.box.x0 + 0.6, x1: fill.box.x1 - 0.6, y0: fill.box.y0 + 0.6, y1: fill.box.y1 - 0.6,
+  })
+  const outsideFor = (show: ShowOp, box: PlacedBox, inked: Box[]): number | null => {
+    const { ink, covers } = coversFor(box, inked)
+    return outsideAfter(show, ink, covers)
+  }
+  // Every cover a box with a background must be clear of: its value's, and its whole background's.
+  const coversFor = (box: PlacedBox, inked: Box[]): { ink: Box[]; covers: Covers } => {
+    const fill = carried(box)
+    if (!fill) return { ink: inked, covers: coversOf(inked) }
+    const text = coversOf(inked, fill)
+    const background = coversOf([backgroundInk(fill)], fill, true)
+    return {
+      ink: [...inked, backgroundInk(fill)],
+      covers: { lastPaint: Math.max(text.lastPaint, background.lastPaint), glyphs: [...text.glyphs, ...background.glyphs] },
+    }
+  }
+  const visibleAt = (j: number, box: PlacedBox, inked: Box[]): boolean => {
+    const state = text.states[j]
+    if (!state || state.inText || state.inPath || !invert(state.ctm)) return false
+    const { ink, covers } = coversFor(box, inked)
+    return visible(state.clips, j, glyphAtOp(j), ink, covers)
+  }
+  const insert = (show: ShowOp, before: PageGlyph | null, box: PlacedBox, inked: Box[], at?: number): boolean => {
+    const fill = carried(box)
+    const covers = coversOf(inked, fill)
+    if (at !== undefined) {
+      const list = plan.outside.get(at) ?? []
+      list.push({ box, at: box.order ?? box.slot.x })
+      plan.outside.set(at, list)
+      plan.placed.add(box)
+      return true
+    }
+    // A background is a path, which cannot go inside a text object.
+    if (!fill && inText(show, before, inked, covers)) {
       const where = before ? key(before) : 'end'
       let byOp = plan.inserts.get(show.index)
       if (!byOp) plan.inserts.set(show.index, (byOp = new Map()))
@@ -1008,7 +1064,7 @@ function planBoxes(text: PageText, boxes: PlacedBox[], tables: PlacedBox[][] = [
       list.sort((p, q) => p.at - q.at)
       byOp.set(where, list)
     } else {
-      const j = outsideAfter(show, inked, covers)
+      const j = outsideFor(show, box, inked)
       if (j === null) return false
       const list = plan.outside.get(j) ?? []
       list.push({ box, at: box.order ?? box.slot.x })
@@ -1066,12 +1122,23 @@ function planBoxes(text: PageText, boxes: PlacedBox[], tables: PlacedBox[][] = [
         const box = s.tr === 0 && s.font?.exact && Number.isFinite(g.dx) ? s.font.underscoreBox(g.code) : null
         return box ? { glyph: g, show: owner, box } : null
       })
-      if (shapes.every((x) => x !== null)) {
+      // Under the box's own background they were hidden: taken out, they
+      // are not drawn back over it. One only partly under it is left in
+      // the text, and the whole run with it, so what shows of it still does.
+      const fill = carried(box)
+      const ink = (g: PageGlyph): Box => ({ x0: g.x0, x1: g.x1, y0: g.baseline - g.size * 0.3, y1: g.baseline + g.size * 0.1 })
+      const hidden = (g: PageGlyph) => {
+        if (!fill) return false
+        const b = ink(g)
+        return b.x0 >= fill.box.x0 && b.x1 <= fill.box.x1 && b.y0 >= fill.box.y0 && b.y1 <= fill.box.y1
+      }
+      const partly = fill !== undefined && glyphs.some((g) => !hidden(g) && overlaps(ink(g), fill.box))
+      if (shapes.every((x) => x !== null) && !partly) {
         for (const shape of shapes) {
           const set = plan.removed.get(shape.glyph.op) ?? new Set()
           set.add(key(shape.glyph))
           plan.removed.set(shape.glyph.op, set)
-          plan.shapes.push(shape)
+          if (!hidden(shape.glyph)) plan.shapes.push(shape)
         }
       }
       glyphs.forEach((g) => taken.add(g))
@@ -1123,15 +1190,30 @@ function planBoxes(text: PageText, boxes: PlacedBox[], tables: PlacedBox[][] = [
     const show = showOf.get(last.op)!
     const next = show.glyphs[show.glyphs.indexOf(last) + 1] ?? null
     const rows = [...placedCells].sort((p, q) => q.slot.y - p.slot.y || p.slot.x - q.slot.x)
+    const inkOf = (cell: PlacedBox) => cell.lines.map((l) => ({
+      x0: l.x,
+      x1: l.x + cell.measure(l.text) + Math.max(0, cell.slot.letterSpacing ?? 0),
+      y0: l.baselineY - cell.slot.size * 0.2,
+      y1: l.baselineY + cell.slot.size * 0.75,
+    }))
+    // A table's backgrounds go in all together or not at all: some moved
+    // under the page's later paint and some not would change which of two
+    // neighbours' shared edge shows. Left out, they are painted over the
+    // page as before, and the cells under them stay on the layer.
+    // And at one place, in the order they were painted, so each shared
+    // edge is covered by the same neighbour as before: the latest place
+    // any of them needs, where all of them must show.
+    const filled = rows.filter((cell) => carried(cell))
+    let together: number | undefined
+    if (filled.length > 0) {
+      const places = filled.map((cell) => outsideFor(show, cell, inkOf(cell)))
+      const last = places.every((j) => j !== null) ? Math.max(...(places as number[])) : null
+      if (last !== null && rows.every((cell) => visibleAt(last, cell, inkOf(cell)))) together = last
+      else for (const cell of rows) delete (cell as InlineBox).fill
+    }
     rows.forEach((cell, k) => {
       cell.order = k
-      const inked = cell.lines.map((l) => ({
-        x0: l.x,
-        x1: l.x + cell.measure(l.text) + Math.max(0, cell.slot.letterSpacing ?? 0),
-        y0: l.baselineY - cell.slot.size * 0.2,
-        y1: l.baselineY + cell.slot.size * 0.75,
-      }))
-      insert(show, next, cell, inked)
+      insert(show, next, cell, inkOf(cell), together)
     })
   }
   return plan
@@ -1169,7 +1251,15 @@ function writeOutside(insert: Insert, state: OpState, fontKey: (f: PDFFont) => s
   const { slot, lines, font } = insert.box as InlineBox
   const back = invert(state.ctm)!
   const c = slot.color
-  let out = `\nq ${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg BT ${fontKey(font)} ${fmt(slot.size)} Tf ${fmt(slot.letterSpacing ?? 0)} Tc 0 Tw 100 Tz 0 Ts 0 Tr\n`
+  const fill = (insert.box as InlineBox).fill
+  let background = ''
+  if (fill) {
+    const { x0, x1, y0, y1 } = fill.box
+    const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => apply(back, x!, y!))
+    const f = fill.color
+    background = `\nq ${fmt(f.r)} ${fmt(f.g)} ${fmt(f.b)} rg ${corners.map((p, k) => `${fmt(p.x)} ${fmt(p.y)} ${k === 0 ? 'm' : 'l'}`).join(' ')} h f Q`
+  }
+  let out = `${background}\nq ${fmt(c.r)} ${fmt(c.g)} ${fmt(c.b)} rg BT ${fontKey(font)} ${fmt(slot.size)} Tf ${fmt(slot.letterSpacing ?? 0)} Tc 0 Tw 100 Tz 0 Ts 0 Tr\n`
   for (const line of lines) {
     if (line.text === '') continue
     const m = multiply([1, 0, 0, 1, line.x, line.baselineY], back)
@@ -1292,6 +1382,8 @@ export function inlineBoxes(
   page: PDFPage,
   boxes: InlineBox[],
   tables: InlineBox[][] = [],
+  /** What the caller paints over the page afterwards, in the space it is shown in. */
+  later: Box[] = [],
 ): Set<InlineBox> {
   if (boxes.length === 0 && tables.length === 0) return new Set()
   const source = pageContentBytes(pdf, page)
@@ -1303,7 +1395,7 @@ export function inlineBoxes(
   } catch {
     return new Set()
   }
-  const plan = planBoxes(text, boxes, tables)
+  const plan = planBoxes(text, boxes, tables, later)
   if (plan.placed.size === 0) return new Set()
   const placed = new Set([...boxes, ...tables.flat()].filter((b) => plan.placed.has(b)))
 

@@ -75,6 +75,13 @@ export type TemplateTable = {
   rowHeights: number[]
   style: TableStyle
   /**
+   * The cells' backgrounds, as the editor's table look sets them: the
+   * header row's (when the first row is a header), every row's, and a
+   * stripe on every second body row. Saved with the layout so the slot
+   * service paints them; each cell from `tableCells` carries its own.
+   */
+  look?: TableFillLook
+  /**
    * What happens to rows of data the table has no room for: left off
    * (absent or `'cut'`, how every table saved before this behaved), or
    * printed on copies of the table's page (`'continue'`, see
@@ -190,8 +197,29 @@ export function rowTop(table: TemplateTable, row: number): number {
  * like any other -- in reading order (left to right, top to bottom), which
  * is also the order the panel and the Tab key follow.
  */
+/** A table's cell backgrounds (`TemplateTable.look`). */
+export type TableFillLook = {
+  header?: boolean
+  headerFill?: RGB
+  rowFill?: RGB
+  striped?: boolean
+  stripeFill?: RGB
+}
+
+/** The colour of a stripe when the table names none. */
+export const DEFAULT_STRIPE_FILL: RGB = { r: 245 / 255, g: 245 / 255, b: 248 / 255 }
+
+/** The background a cell on `row` takes from its table's look, or none. */
+export function tableCellFill(look: TableFillLook | undefined, row: number): RGB | undefined {
+  if (!look) return undefined
+  if (look.header && row === 0) return look.headerFill
+  const body = row - (look.header ? 1 : 0)
+  return look.striped && body % 2 === 1 ? (look.stripeFill ?? DEFAULT_STRIPE_FILL) : look.rowFill
+}
+
 export function tableCells(table: TemplateTable): Slot[] {
   const cells: Slot[] = []
+  const fillOf = (row: number) => tableCellFill(table.look, row)
   table.rowHeights.forEach((height, row) => {
     let x = table.x
     const y = rowTop(table, row)
@@ -207,6 +235,7 @@ export function tableCells(table: TemplateTable): Slot[] {
         width: column.width,
         height,
         text: '',
+        ...(fillOf(row) && { fill: fillOf(row) }),
       })
       x += column.width
     }

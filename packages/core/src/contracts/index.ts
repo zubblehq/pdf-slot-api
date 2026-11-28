@@ -1,6 +1,6 @@
 import { z } from 'zod'
-import { SHOW_ON, TABLE_OVERFLOWS, defaultTableName, uniqueTableName } from '../index.js'
-import type { FileId, StoredFile, StoredTable, TableStyle, TemplateLayout, TemplateSlot, TemplateValues } from '../index.js'
+import { DATE_PARTS, PAGE_NUMBER_PARTS, SHOW_ON, TABLE_OVERFLOWS, defaultTableName, uniqueTableName } from '../index.js'
+import type { FileId, SlotField, StoredFile, StoredTable, TableStyle, TemplateLayout, TemplateSlot, TemplateValues } from '../index.js'
 
 /**
  * Request/response shapes shared by the API and the web client -- one source
@@ -20,6 +20,8 @@ import type { FileId, StoredFile, StoredTable, TableStyle, TemplateLayout, Templ
 
 export const MAX_JOB_RECORDS = 5000
 export const JOB_BATCH_SIZE = 25
+/** The longest picture data URL an Image box may carry: about 3 MB of image. */
+export const MAX_FIELD_IMAGE_CHARS = 4_000_000
 
 /** 64-hex SHA-256 (content hash) or 32-hex random id (see apps/web fileHash.ts). */
 export const fileIdSchema = z.string().regex(/^(?:[0-9a-f]{64}|[0-9a-f]{32})$/)
@@ -32,6 +34,15 @@ export const fontIdSchema = z.enum([
   'mono-light', 'mono-medium', 'mono-semibold', 'mono-bold',
 ])
 export const pageSizeSchema = z.object({ width: z.number().positive(), height: z.number().positive() })
+
+/** A box that is not plain text (document/fields.ts). */
+export const slotFieldSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('tick') }),
+  z.object({ kind: z.literal('date'), part: z.enum(DATE_PARTS).optional(), from: z.string().min(1).optional() }),
+  z.object({ kind: z.literal('pageNumber'), part: z.enum(PAGE_NUMBER_PARTS).optional() }),
+  // A data URL; capped so one layout cannot carry an unbounded upload.
+  z.object({ kind: z.literal('image'), src: z.string().max(MAX_FIELD_IMAGE_CHARS).regex(/^data:image\/(png|jpe?g);base64,/i).optional() }),
+]) satisfies z.ZodType<SlotField>
 
 export const templateSlotSchema = z.object({
   id: z.string().min(1),
@@ -56,6 +67,10 @@ export const templateSlotSchema = z.object({
   padding: z.number().min(0).optional(),
   /** Which copies of its page the box prints on when a table there continues; every copy when absent. */
   showOn: z.enum(SHOW_ON).optional(),
+  /** A tick, a date part, a page number or a picture (document/fields.ts); plain text when absent. */
+  field: slotFieldSchema.optional(),
+  /** A background behind the box; none when absent. */
+  fill: z.object({ r: z.number().min(0).max(1), g: z.number().min(0).max(1), b: z.number().min(0).max(1) }).optional(),
 }) satisfies z.ZodType<TemplateSlot>
 
 /** The typography every cell of a table shares. */
@@ -100,6 +115,14 @@ export const templateTableSchema = z.object({
   })).min(1),
   rowHeights: z.array(z.number().positive()).min(1),
   style: tableStyleSchema,
+  /** The cells' backgrounds: header row, rows, stripes (`TableFillLook`). */
+  look: z.object({
+    header: z.boolean().optional(),
+    headerFill: z.object({ r: z.number().min(0).max(1), g: z.number().min(0).max(1), b: z.number().min(0).max(1) }).optional(),
+    rowFill: z.object({ r: z.number().min(0).max(1), g: z.number().min(0).max(1), b: z.number().min(0).max(1) }).optional(),
+    striped: z.boolean().optional(),
+    stripeFill: z.object({ r: z.number().min(0).max(1), g: z.number().min(0).max(1), b: z.number().min(0).max(1) }).optional(),
+  }).optional(),
   /** Rows of data past the last row: left off when absent, or printed on copies of the page. */
   overflow: z.enum(TABLE_OVERFLOWS).optional(),
   /** How low a table that continues fills its own page, when sized there. */

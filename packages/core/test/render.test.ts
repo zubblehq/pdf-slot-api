@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
   PDFArray,
+  PDFDict,
   PDFDocument,
   PDFName,
   PDFRawStream,
@@ -18,7 +19,7 @@ import {
 } from '@cantoo/pdf-lib'
 import * as fontkit from 'fontkit'
 import { expect, test, vi } from 'vitest'
-import { readSourceStamp, renderPdf, renderPdfIncremental } from '../src/render/pdf.js'
+import { readSourceStamp, renderPdf, renderPdfIncremental, sealPaints } from '../src/render/pdf.js'
 import { FONT_FILES, FONT_IDS, type FontBytes } from '../src/fonts/registry.js'
 import { normalizePdf } from '../src/document/normalize.js'
 import type { Slot } from '../src/document/types.js'
@@ -470,4 +471,77 @@ test("a table's values are written in after its printed headings, row by row", a
   )
   expect(await textOf(out)).toBe('CompanyAmountAcme$10Beta$20Signed')
   expect(await markedStreamsPerPage(out)).toEqual([0])
+})
+
+// A 2 x 1 red PNG.
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADElEQVR4nGP8zwACAAYIAQFazwZIAAAAAElFTkSuQmCC'
+
+test('an Image box draws its picture fitted inside the box, centred, its shape kept', async () => {
+  const doc = await blankDoc()
+  // 2:1 in a 100 x 20 box: 40 wide, 20 tall, 30 in from the left.
+  const out = await renderPdf(doc, [slot({ text: '', width: 100, height: 20, field: { kind: 'image', src: PNG } })], fonts)
+  const pdf = await PDFDocument.load(out)
+  const page = pdf.getPage(0)
+  const images = page.node.Resources()?.lookup(PDFName.of('XObject'), PDFDict)
+  expect(images?.keys().length).toBe(1)
+  expect((await markedStreamsPerPage(out))[0]).toBe(1)
+})
+
+test('an Image box with no picture, or one that is not a PNG or JPEG, draws nothing and does not fail', async () => {
+  const doc = await blankDoc()
+  const out = await renderPdf(doc, [
+    slot({ id: 'a', text: '', field: { kind: 'image' } }),
+    slot({ id: 'b', text: '', field: { kind: 'image', src: 'data:image/gif;base64,R0lG' } }),
+  ], fonts)
+  const page = (await PDFDocument.load(out)).getPage(0)
+  expect(page.node.Resources()?.lookup(PDFName.of('XObject'), PDFDict)?.keys().length ?? 0).toBe(0)
+})
+
+// ---------------------------------------------------------------------------
+// Backgrounds (RenderOptions.paints): written in with their box where exact
+// ---------------------------------------------------------------------------
+
+const filledTable = async (draw?: (page: PDFPage, font: PDFFont) => void) => {
+  const { doc } = await formDoc((page, font) => {
+    page.drawText('Company', { x: 50, y: 700, size: 10, font })
+    page.drawText('Amount', { x: 200, y: 700, size: 10, font })
+    draw?.(page, font)
+    page.drawText('Signed', { x: 50, y: 500, size: 10, font })
+  })
+  const cell = (id: string, x: number, y: number, text: string) => slot({ id, x, y, width: 150, height: 20, text, size: 10 })
+  const slots = [cell('t1#1:a', 50, 690, 'Acme'), cell('t1#1:b', 200, 690, '$10'), cell('t1#2:a', 50, 670, 'Beta'), cell('t1#2:b', 200, 670, '$20')]
+  const grey = { r: 0.9, g: 0.9, b: 0.9 }
+  const paints = [
+    ...slots.map((s) => ({ page: 0, x: s.x, y: s.y, width: 150, height: 20, color: grey, slotId: s.id })),
+    // A table line over them, thin: it hides nothing.
+    { page: 0, x: 50, y: 670.25, width: 300, height: 0.5, color: { r: 0, g: 0, b: 0 } },
+  ]
+  return { doc, slots, paints }
+}
+
+test("a filled table's cells go in with their backgrounds, after its headings, so they copy in place", async () => {
+  const { doc, slots, paints } = await filledTable()
+  const out = await renderPdf(doc, slots, fonts, { paints })
+  expect(await textOf(out)).toBe('CompanyAmountAcme$10Beta$20Signed')
+  // Each background painted just before its value, in the page's own content.
+  const content = requireContentStreamText(out)
+  expect(content.match(/0\.9 0\.9 0\.9 rg [^Q]* h f Q/g)).toHaveLength(4)
+})
+
+test('a background the page draws over later is left painted over the page, its cells on the layer', async () => {
+  // Printed after the headings, inside the first row's cells: a background
+  // written in before it would no longer cover it.
+  const { doc, slots, paints } = await filledTable((page, font) => page.drawText('note', { x: 120, y: 684, size: 8, font }))
+  const out = await renderPdf(doc, slots, fonts, { paints })
+  // The values after everything the page prints, as before.
+  expect(await textOf(out)).toBe('CompanyAmountnoteSignedAcme$10Beta$20')
+  expect((await markedStreamsPerPage(out))[0]).toBe(1)
+})
+
+test('sealPaints: a background reaches under the one to its right and the one below, not past the table', () => {
+  const box = (x: number, y: number) => ({ page: 0, x, y, width: 10, height: 10 })
+  const [a, b, c] = sealPaints([box(0, 100), box(10, 100), box(0, 90)])
+  expect([a!.width, a!.height]).toEqual([10.5, 10.5])
+  expect([b!.width, b!.height]).toEqual([10, 10])
+  expect([c!.width, c!.height]).toEqual([10, 10])
 })
