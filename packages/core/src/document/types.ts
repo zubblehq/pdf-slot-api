@@ -1,3 +1,4 @@
+import type { SlotField } from './fields'
 import type { FontId } from '../fonts/registry'
 import type { Align, VerticalAlign } from '../layout/wrap'
 
@@ -74,6 +75,19 @@ export type Slot = {
    * difference.
    */
   showOn?: ShowOn
+  /**
+   * What kind of box it is beyond text: a tick, a date part, a page
+   * number, a picture (document/fields.ts). Absent = plain text, which is
+   * every slot saved before fields existed. Its text is worked out by
+   * `resolveFields` before a render; a picture is drawn by the renderer.
+   */
+  field?: SlotField
+  /**
+   * A colour behind the box, covering what is printed under it. Saved with
+   * the layout so the slot service paints it too (`slotPaints`); the
+   * renderer itself paints only what it is handed as `paints`.
+   */
+  fill?: RGB
 }
 
 export const SHOW_ON = ['every', 'first', 'last'] as const

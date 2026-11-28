@@ -1,4 +1,4 @@
-import { createFontMetrics, describeUnsupportedCharacters, findUnsupportedSlots, normalizePdf, recordPages, renderPdf, tableIdOfCell, toSlots, type EditorDocument, type FontBytes, type FontId, type FontMetrics, type TemplateLayout } from '@pdf-slot/core'
+import { createFontMetrics, describeUnsupportedCharacters, findUnsupportedSlots, normalizePdf, recordPages, renderPdf, resolveFields, slotPaints, tableIdOfCell, toSlots, type EditorDocument, type FontBytes, type FontId, type FontMetrics, type TemplateLayout } from '@pdf-slot/core'
 import { JOB_BATCH_SIZE } from '@pdf-slot/core/contracts'
 import { FatalJobError } from './fatal.js'
 import { readAll } from '../blob/blobStore.js'
@@ -90,7 +90,11 @@ export async function renderBatch(jobId: string, indices: number[]): Promise<voi
       await markItem(ctx.db, jobId, index, { status: 'failed', error: err instanceof Error ? err.message : String(err) })
       continue
     }
-    const { plan, slots } = paged
+    // Ticks, date parts and page numbers print what the editor's download
+    // does, worked out by the same code once the pages are known; a
+    // picture is drawn by the renderer.
+    const { plan } = paged
+    const slots = resolveFields(paged.slots, plan.pageOrder.length)
     const unsupported = findUnsupportedSlots(slots, metrics)
     if (unsupported.length > 0) {
       const names = unsupported.map((u) => `${slotLabel(layout, u.slotId)}: ${describeUnsupportedCharacters(u.characters)}`)
@@ -98,7 +102,8 @@ export async function renderBatch(jobId: string, indices: number[]): Promise<voi
       continue
     }
     try {
-      const bytes = await renderPdf(doc, slots, fonts, { pageOrder: plan.pageOrder })
+      // The boxes' and cells' backgrounds, as the editor paints them.
+      const bytes = await renderPdf(doc, slots, fonts, { pageOrder: plan.pageOrder, paints: slotPaints(slots, metrics) })
       await ctx.blobs.put(itemPath(jobId, index), bytes, 'application/pdf')
       await markItem(ctx.db, jobId, index, { status: 'done', pdfPath: itemPath(jobId, index) })
     } catch (err) {

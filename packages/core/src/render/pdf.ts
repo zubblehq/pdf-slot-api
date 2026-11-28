@@ -8,6 +8,7 @@ import {
   PDFPage,
   PDFRef,
   type PDFFont,
+  type PDFImage,
   PDFStream,
   PDFString,
   degrees,
@@ -19,11 +20,11 @@ import {
 // that package crashes inside `TTFSubset.encode` on save when subsetting
 // (see test/metrics-characterization.test.ts).
 import * as fontkit from 'fontkit'
-import type { EditorDocument, Slot } from '../document/types'
+import type { EditorDocument, RGB, Slot } from '../document/types'
 import type { FontBytes, FontId } from '../fonts/registry'
 import { normalizeRotation, toUnrotatedPoint } from '../geometry/rotation'
 import { SPACED_TEXT_FEATURES, createFontMetrics } from '../layout/metrics'
-import { layoutText, slotLayout, type PositionedLine } from '../layout/wrap'
+import { layoutHeight, layoutText, slotInset, slotLayout, type PositionedLine } from '../layout/wrap'
 import { inlineBoxes, restoreOriginalContents, type InlineBox } from './inline'
 
 /** Fixed so identical input yields identical bytes. */
@@ -84,7 +85,7 @@ export async function renderPdf(
   }
   for (const ref of stripped) pdf.context.delete(ref)
   if (options.pageOrder) arrangePages(pdf, options.pageOrder)
-  await drawSlots(pdf, slots, fonts)
+  await drawSlots(pdf, slots, fonts, options.paints ?? [])
   stampSource(pdf, doc.id)
   return finish(pdf, (p) => p.save({ useObjectStreams: false }))
 }
@@ -98,6 +99,84 @@ export type RenderOptions = {
    * Absent: every page once, as it is.
    */
   pageOrder?: readonly number[]
+  /**
+   * Rectangles painted over the page before the text: boxes' backgrounds
+   * and tables' lines, in the order given (`sealPaints` closes the seams
+   * between neighbours first). One tied to a box (`slotId`) is written into
+   * the page's own text with the box's value where that is exact (see
+   * render/inline.ts), so a filled cell copies in place too.
+   */
+  paints?: readonly PaintBox[]
+}
+
+/** A rectangle to paint: in its page's displayed space, top-left corner and size, PDF points (y up). */
+export type PaintBox = {
+  page: number
+  x: number
+  y: number
+  width: number
+  height: number
+  color: RGB
+  /** The box it is the background of, if any. */
+  slotId?: string
+}
+
+/** How far, PDF points, a background reaches under the one beside or below it. */
+export const PAINT_SEAM = 0.5
+const EDGE = 0.01
+const overlapsSpan = (a0: number, a1: number, b0: number, b1: number) => Math.min(a1, b1) - Math.max(a0, b0) > EDGE
+
+/**
+ * The rectangles with every shared edge closed. A table's cells are painted
+ * one rectangle each, edge to edge, and a viewer smooths each rectangle's
+ * edges on its own -- so where two meet it leaves a hairline of the page
+ * beneath. A rectangle with another starting at its right or bottom edge
+ * reaches PAINT_SEAM under it instead; outer edges stay where they are.
+ */
+export function sealPaints<T extends Omit<PaintBox, 'slotId' | 'color'>>(boxes: readonly T[]): T[] {
+  return boxes.map((box) => {
+    const right = box.x + box.width
+    const bottom = box.y - box.height
+    const others = boxes.filter((o) => o !== box && o.page === box.page)
+    const besideRight = others.some((o) => Math.abs(o.x - right) < EDGE && overlapsSpan(bottom, box.y, o.y - o.height, o.y))
+    const below = others.some((o) => Math.abs(o.y - bottom) < EDGE && overlapsSpan(box.x, right, o.x, o.x + o.width))
+    if (!besideRight && !below) return box
+    return { ...box, width: box.width + (besideRight ? PAINT_SEAM : 0), height: box.height + (below ? PAINT_SEAM : 0) }
+  })
+}
+
+/**
+ * The backgrounds of the slots that have one (`Slot.fill`), each as big as
+ * the box the editor draws: its width, and the taller of its text (with
+ * its inset) and its set height. What the slot service hands `renderPdf`
+ * as `paints`, so a bulk PDF has the editor's backgrounds.
+ */
+export function slotPaints(slots: readonly Slot[], metricsFor: (id: FontId) => ReturnType<typeof createFontMetrics>): PaintBox[] {
+  const out: PaintBox[] = []
+  for (const slot of slots) {
+    if (!slot.fill) continue
+    const m = metricsFor(slot.fontId)
+    const lines = layoutText(slotLayout(slot, slot.text, m), m)
+    const text = layoutHeight(Math.max(1, lines.length), slot.size, slot.lineHeight, m) + slotInset(slot, m).top
+    out.push({ page: slot.page, x: slot.x, y: slot.y, width: slot.width, height: Math.max(text, slot.height ?? 0), color: slot.fill, slotId: slot.id })
+  }
+  return out
+}
+
+/** A rectangle painted onto `page` in its displayed space, mapped into the unrotated content stream. */
+function paintRect(page: PDFPage, box: Omit<PaintBox, 'page' | 'slotId'>): void {
+  const rotation = normalizeRotation(page.getRotation().angle)
+  const size = page.getSize()
+  const a = toUnrotatedPoint({ x: box.x, y: box.y - box.height }, size, rotation)
+  const b = toUnrotatedPoint({ x: box.x + box.width, y: box.y }, size, rotation)
+  page.drawRectangle({
+    x: Math.min(a.x, b.x),
+    y: Math.min(a.y, b.y),
+    width: Math.abs(b.x - a.x),
+    height: Math.abs(b.y - a.y),
+    color: rgb(box.color.r, box.color.g, box.color.b),
+    borderWidth: 0,
+  })
 }
 
 /**
@@ -244,8 +323,70 @@ async function finish(pdf: PDFDocument, save: (p: PDFDocument) => Promise<Uint8A
   return save(pdf)
 }
 
-async function drawSlots(pdf: PDFDocument, slots: Slot[], fonts: FontBytes): Promise<void> {
+/**
+ * Each Image box's picture, fitted inside its box (its shape kept,
+ * centred), as tall as the box the editor draws: its set height, and at
+ * least one line. Drawn from the corner that shows bottom-left and turned
+ * with the page, like text. A picture that is not a PNG or JPEG data URL
+ * is skipped, never an error -- one bad upload must not fail a batch.
+ */
+/** Each Image box with a picture: its slot and the box it fills, in the page's displayed space. */
+function imageBoxes(slots: Slot[], fonts: FontBytes): { slot: Slot; src: string; page: number; box: { x0: number; x1: number; y0: number; y1: number } }[] {
+  const metrics = new Map<FontId, ReturnType<typeof createFontMetrics>>()
+  const out: ReturnType<typeof imageBoxes> = []
+  for (const slot of slots) {
+    const src = slot.field?.kind === 'image' ? slot.field.src : undefined
+    if (!src) continue
+    let m = metrics.get(slot.fontId)
+    if (!m) {
+      m = createFontMetrics(fonts[slot.fontId])
+      metrics.set(slot.fontId, m)
+    }
+    const boxHeight = Math.max(slot.height ?? 0, layoutHeight(1, slot.size, slot.lineHeight, m))
+    out.push({ slot, src, page: slot.page, box: { x0: slot.x, x1: slot.x + slot.width, y0: slot.y - boxHeight, y1: slot.y } })
+  }
+  return out
+}
+
+async function drawImages(pdf: PDFDocument, slots: Slot[], fonts: FontBytes, touched: Set<PDFPage>): Promise<void> {
+  const pages = pdf.getPages()
+  const embedded = new Map<string, PDFImage | null>()
+  for (const { slot, src, box } of imageBoxes(slots, fonts)) {
+    const page = pages[slot.page]
+    if (!page) continue
+    if (!embedded.has(src)) embedded.set(src, await embedImage(pdf, src))
+    const image = embedded.get(src)
+    if (!image) continue
+    const boxHeight = box.y1 - box.y0
+    const scale = Math.min(slot.width / image.width, boxHeight / image.height)
+    const width = image.width * scale
+    const height = image.height * scale
+    const left = slot.x + (slot.width - width) / 2
+    const bottom = slot.y - boxHeight + (boxHeight - height) / 2
+    const rotation = normalizeRotation(page.getRotation().angle)
+    const corner = toUnrotatedPoint({ x: left, y: bottom }, page.getSize(), rotation)
+    page.drawImage(image, { x: corner.x, y: corner.y, width, height, rotate: degrees(rotation) })
+    touched.add(page)
+  }
+}
+
+/** A PNG or JPEG data URL embedded in the file; null for anything else. */
+async function embedImage(pdf: PDFDocument, dataUrl: string): Promise<PDFImage | null> {
+  const match = /^data:image\/(png|jpe?g);base64,(.*)$/i.exec(dataUrl)
+  if (!match) return null
+  try {
+    // atob, not Buffer: this runs in the browser too.
+    const bytes = Uint8Array.from(atob(match[2]!), (c) => c.charCodeAt(0))
+    return match[1]!.toLowerCase() === 'png' ? await pdf.embedPng(bytes) : await pdf.embedJpg(bytes)
+  } catch {
+    return null
+  }
+}
+
+async function drawSlots(pdf: PDFDocument, slots: Slot[], fonts: FontBytes, paints: readonly PaintBox[] = []): Promise<void> {
   pdf.registerFontkit(fontkit)
+  const sealed = sealPaints(paints)
+  const toBox = (p: PaintBox) => ({ x0: p.x, x1: p.x + p.width, y0: p.y - p.height, y1: p.y })
 
   const pages = pdf.getPages()
   // Pages this call drew on: each gets exactly one new content stream
@@ -300,16 +441,22 @@ async function drawSlots(pdf: PDFDocument, slots: Slot[], fonts: FontBytes): Pro
   // and page: the copies of a page each carry their own.
   const inline = new Set<Slot>()
   const byPage = new Map<PDFPage, { boxes: InlineBox[]; tables: Map<string, InlineBox[]> }>()
+  const fillOf = new Map<string, PaintBox>()
+  for (const paint of sealed) if (paint.slotId !== undefined) fillOf.set(`${paint.page}:${paint.slotId}`, paint)
+  const inlined = new Map<Slot, InlineBox>()
   for (const p of prepared) {
     const entry = byPage.get(p.page) ?? { boxes: [], tables: new Map<string, InlineBox[]>() }
     byPage.set(p.page, entry)
     const spacing = p.slot.letterSpacing ?? 0
+    const paint = fillOf.get(`${p.slot.page}:${p.slot.id}`)
     const box: InlineBox = {
       slot: p.slot,
       lines: p.lines.filter((l) => l.text !== ''),
       font: p.font,
       measure: (t) => p.metrics.widthOfText(t, p.slot.size, spacing),
+      ...(paint && { fill: { box: toBox(paint), color: paint.color } }),
     }
+    inlined.set(p.slot, box)
     const hash = p.slot.id.indexOf('#')
     if (hash < 0) entry.boxes.push(box)
     else {
@@ -317,9 +464,31 @@ async function drawSlots(pdf: PDFDocument, slots: Slot[], fonts: FontBytes): Pro
       entry.tables.set(tableId, [...(entry.tables.get(tableId) ?? []), box])
     }
   }
+  // What is painted over each page afterwards: every background (a box
+  // carrying its own is told apart by it), and every picture.
+  const laterOn = (pageIndex: number): ReturnType<typeof toBox>[] => [
+    ...sealed.filter((p) => p.page === pageIndex).map(toBox),
+    ...imageBoxes(slots, fonts).filter((b) => b.page === pageIndex).map((b) => b.box),
+  ]
   for (const [page, { boxes, tables }] of byPage) {
-    for (const box of inlineBoxes(pdf, page, boxes, [...tables.values()])) inline.add(box.slot)
+    const own = [...boxes, ...[...tables.values()].flat()].map((b) => b.fill?.box).filter((b) => b !== undefined)
+    // The background boxes are the very objects the boxes carry, so the
+    // planner can tell a box's own background from another's.
+    const later = laterOn(pages.indexOf(page)).map((b) => own.find((o) => o.x0 === b.x0 && o.x1 === b.x1 && o.y0 === b.y0 && o.y1 === b.y1) ?? b)
+    for (const box of inlineBoxes(pdf, page, boxes, [...tables.values()], later)) inline.add(box.slot)
   }
+
+  // The backgrounds not written in with their box, then the pictures, then
+  // the text the page could not take, over both.
+  for (const paint of sealed) {
+    const page = pages[paint.page]
+    if (!page) continue
+    const owner = paint.slotId === undefined ? undefined : [...inlined.entries()].find(([slot]) => slot.id === paint.slotId && slot.page === paint.page)
+    if (owner && inline.has(owner[0]) && owner[1].fill) continue
+    paintRect(page, paint)
+    touched.add(page)
+  }
+  await drawImages(pdf, slots, fonts, touched)
 
   for (const { slot, page, font, lines } of prepared) {
     if (inline.has(slot)) continue

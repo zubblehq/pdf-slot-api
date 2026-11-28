@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { unzipSync } from 'fflate'
-import { normalizePdf, renderPdf, toSlots } from '@pdf-slot/core'
+import { normalizePdf, renderPdf, resolveFields, toSlots } from '@pdf-slot/core'
 import { createTestDb } from './helpers/db.js'
 import { createMemoryBlobStore } from '../src/blob/memoryBlobStore.js'
 import { readAll } from '../src/blob/blobStore.js'
@@ -15,13 +15,13 @@ import { requireContentStreamText } from '../../../packages/core/test/helpers/co
 
 const fonts = coreFonts()
 
-async function setup(records: Record<string, string>[], options: { fillFromTemplate?: boolean; typedIn?: Record<string, string> } = {}) {
+async function setup(records: Record<string, string>[], options: { fillFromTemplate?: boolean; typedIn?: Record<string, string>; slots?: unknown[] } = {}) {
   const db = await createTestDb()
   const blobs = createMemoryBlobStore()
   const bytes = await twoPagePdf()
   await blobs.put(`files/${FILE_ID}.pdf`, bytes, 'application/pdf')
   await upsertFile(db, { fileId: FILE_ID, name: 'form.pdf', pages: [{ width: 612, height: 792 }, { width: 612, height: 792 }], blobPath: `files/${FILE_ID}.pdf`, createdAt: '2026-09-19T00:00:00.000Z' })
-  const layout = { fileId: FILE_ID, updatedAt: '2026-09-19T00:00:00.000Z', slots: [slot(), slot({ id: 's2', name: 'Date', order: 1, page: 1, fontId: 'mono' })] } as never
+  const layout = { fileId: FILE_ID, updatedAt: '2026-09-19T00:00:00.000Z', slots: options.slots ?? [slot(), slot({ id: 's2', name: 'Date', order: 1, page: 1, fontId: 'mono' })] } as never
   await putLayout(db, layout)
   if (options.typedIn) {
     await putValues(db, { fileId: FILE_ID, values: options.typedIn, updatedAt: '2026-09-19T00:00:00.000Z' })
@@ -80,6 +80,37 @@ describe('generation steps', () => {
     expect([job.done, job.failed]).toEqual([jobAfterFirst.done, jobAfterFirst.failed])
     expect([job.done, job.failed]).toEqual([2, 0])
     expect(blobs.paths().slice().sort()).toEqual(pathsAfterFirst)
+  })
+})
+
+describe('boxes that are not plain text print in a bulk PDF what the editor prints', () => {
+  it('a tick prints X, a date box its part of the date it reads, a page number its page of the count', async () => {
+    const { db, blobs, bytes, layout } = await setup([{ Owner: 'yes', Signed: '2026-11-20' }], {
+      slots: [
+        slot({ id: 'tick', name: 'Owner', field: { kind: 'tick' } }),
+        slot({ id: 'date', name: 'Signed', order: 1, y: 650 }),
+        slot({ id: 'month', name: 'Month', order: 2, y: 600, field: { kind: 'date', part: 'month', from: 'date' } }),
+        slot({ id: 'pg', name: 'Page', order: 3, page: 1, field: { kind: 'pageNumber', part: 'full' } }),
+      ],
+    })
+    await renderBatch('j1', [0])
+    expect((await getJob(db, 'j1'))!.items[0]!.status).toBe('done')
+    const generated = await readAll((await blobs.get(itemPath('j1', 0)))!.stream)
+    // Exactly what a render of the boxes as the editor prints them draws.
+    const printed = resolveFields(toSlots(layout, { fileId: FILE_ID, updatedAt: 't', values: { tick: 'yes', date: '2026-11-20' } }), 2)
+    expect(printed.map((s) => s.text)).toEqual(['X', '2026-11-20', 'November', 'Page 2 of 2'])
+    const expected = await renderPdf(await normalizePdf(bytes, FILE_ID), printed, fonts)
+    expect(requireContentStreamText(generated)).toBe(requireContentStreamText(expected))
+  })
+})
+
+describe('backgrounds saved with the layout print in a bulk PDF', () => {
+  it('a filled box is painted, behind its value', async () => {
+    const red = { r: 1, g: 0, b: 0 }
+    const { blobs } = await setup([{ Name: 'Abel' }], { slots: [slot({ fill: red, height: 30 })] })
+    await renderBatch('j1', [0])
+    const text = requireContentStreamText(await readAll((await blobs.get(itemPath('j1', 0)))!.stream))
+    expect(text).toMatch(/1 0 0 rg/)
   })
 })
 

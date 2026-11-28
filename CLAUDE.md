@@ -72,7 +72,7 @@ and Bun runs it directly; a bundler here would exist only to undo that.
 packages/core/        the geometry, the renderer, and the wire format
   src/layout/         wrapping and text metrics
   src/geometry/       PDF ↔ screen coordinates
-  src/document/       pages, tables, normalisation
+  src/document/       pages, tables, normalisation, fields (tick / date part / page number / picture)
   src/render/         writing the PDF
   src/fonts/          the five faces, and their embedded base64
   src/contracts/      zod schemas + the version guard → @pdf-slot/core/contracts

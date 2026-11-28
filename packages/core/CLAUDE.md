@@ -49,11 +49,15 @@ src/
   index.ts         the public surface — everything a consumer imports
   layout/          wrapping, text metrics, font measurement
   geometry/        PDF ↔ screen coordinates, the Y-flip
-  document/        pages, tables, normalising an uploaded PDF
+  document/        pages, tables, normalising an uploaded PDF; fields.ts:
+                   tick, date part, page number and picture boxes
+                   (`Slot.field`), what they print (`resolveFields`)
   render/          writing the PDF with pdf-lib; inline.ts writes values into
                    the page's own text at their blanks, so copying a filled
                    form reads in order (anything it cannot do exactly stays
-                   on the separate layer)
+                   on the separate layer); `RenderOptions.paints` are box
+                   backgrounds and table lines, a background written in
+                   with its value where that is exact
   fonts/           the twenty-two faces, their registry, and their embedded base64
   contracts/       zod schemas for the wire + the version guard
 test/

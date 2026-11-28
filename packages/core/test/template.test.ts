@@ -168,3 +168,83 @@ test('a table under a continuing one stops it, and prints only on its own page',
   expect(itemCells.every((c) => c.y - (c.height ?? 0) >= 304 - 0.01)).toBe(true)
   expect(new Set(slots.filter((s) => s.id.startsWith('totals#')).map((s) => s.page))).toEqual(new Set([0]))
 })
+
+// --- Fields: boxes that are not plain text (document/fields.ts) ---
+
+import { fieldText, formatDatePart, isTicked, pageNumberText, readDay, resolveFields } from '../src/document/fields.js'
+
+const box = (over: Partial<Slot>): Slot => ({
+  id: 'b', page: 0, x: 0, y: 700, width: 100, text: '', fontId: 'sans', size: 10,
+  color: { r: 0, g: 0, b: 0 }, align: 'left', lineHeight: 1.2, ...over,
+})
+const nowhere = { page: 1, total: 1 }
+
+test('a tick box prints X for anything but empty and the ways of saying no', () => {
+  for (const on of ['X', 'yes', 'true', '1', 'Owner']) expect(isTicked(on)).toBe(true)
+  for (const off of ['', ' ', 'false', 'No', '0', 'off']) expect(isTicked(off)).toBe(false)
+  expect(fieldText({ kind: 'tick' }, 'true', () => undefined, nowhere)).toBe('X')
+  expect(fieldText({ kind: 'tick' }, '', () => undefined, nowhere)).toBe('')
+})
+
+test('a date box prints the part of the day it is set to, 11th to 13th included', () => {
+  const day = '2026-11-03'
+  expect(['full', 'long', 'day', 'dayOrdinal', 'month', 'monthNumber', 'monthDay', 'year', 'yearShort'].map((p) => formatDatePart(day, p as never)))
+    .toEqual(['11/03/2026', 'November 3, 2026', '3', '3rd', 'November', '11', 'November 3', '2026', '26'])
+  expect(['2026-11-11', '2026-11-12', '2026-11-13', '2026-11-22'].map((d) => formatDatePart(d, 'dayOrdinal'))).toEqual(['11th', '12th', '13th', '22nd'])
+})
+
+test('a day is read as written, never moved into a time zone; anything else is no day', () => {
+  expect(readDay('2026-11-20T00:00:00.000Z')).toBe('2026-11-20')
+  expect(readDay('11/20/2026')).toBe('2026-11-20')
+  expect(readDay('2026-02-30')).toBeNull()
+  expect(readDay('TBD')).toBeNull()
+})
+
+test('a page number box words its page, the count, or both', () => {
+  expect([undefined, 'total', 'pageOfTotal', 'full'].map((p) => pageNumberText(p as never, 2, 5))).toEqual(['2', '5', '2 of 5', 'Page 2 of 5'])
+})
+
+test('resolveFields: a date typed once fills the boxes that read it, page numbers count every printed page', () => {
+  const slots = [
+    box({ id: 'date', text: '2026-11-20' }),
+    box({ id: 'day', field: { kind: 'date', part: 'dayOrdinal', from: 'date' } }),
+    box({ id: 'month', field: { kind: 'date', part: 'month', from: 'date' } }),
+    box({ id: 'pg', field: { kind: 'pageNumber', part: 'pageOfTotal' } }),
+    box({ id: 'pg@1', page: 1, field: { kind: 'pageNumber', part: 'pageOfTotal' } }),
+    box({ id: 'logo', text: 'ignored', field: { kind: 'image', src: 'data:image/png;base64,x' } }),
+  ]
+  expect(resolveFields(slots, 2).map((s) => s.text)).toEqual(['2026-11-20', '20th', 'November', '1 of 2', '2 of 2', ''])
+})
+
+test('a field is saved with the layout and read back from it', () => {
+  const field = { kind: 'date', part: 'year', from: 'x' } as const
+  const layout = toLayout('f', [box({ id: 'y', field })], { y: 'Year' }, 'now')
+  expect(layout.slots[0]!.field).toEqual(field)
+  expect(toSlots(layout)[0]!.field).toEqual(field)
+})
+
+// --- Backgrounds saved with the layout, for the slot service ---
+
+import { tableCellFill, tableCells } from '../src/document/table.js'
+import { slotPaints } from '../src/render/pdf.js'
+import { createFontMetrics } from '../src/layout/metrics.js'
+import { FONT_FILES } from '../src/fonts/registry.js'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+
+test("a table's cells carry its look's backgrounds: header, rows, every second body row striped", () => {
+  const grey = { r: 0.9, g: 0.9, b: 0.9 }
+  const white = { r: 1, g: 1, b: 1 }
+  const look = { header: true, headerFill: grey, rowFill: white, striped: true }
+  expect([0, 1, 2, 3].map((row) => tableCellFill(look, row))).toEqual([grey, white, { r: 245 / 255, g: 245 / 255, b: 248 / 255 }, white])
+  expect(tableCellFill(undefined, 0)).toBeUndefined()
+  const table = { id: 't', name: 'T', page: 0, x: 0, y: 700, columns: [{ key: 'a', name: 'A', width: 50 }], rowHeights: [20, 20], style: { fontId: 'sans', size: 10, color: { r: 0, g: 0, b: 0 }, align: 'left', lineHeight: 1.2 }, look } as never
+  expect(tableCells(table).map((c) => c.fill)).toEqual([grey, white])
+})
+
+test('slotPaints: a filled box is painted as big as the editor draws it, tied to its box', () => {
+  const sans = createFontMetrics(new Uint8Array(readFileSync(fileURLToPath(new URL(`../src/fonts/files/${FONT_FILES.sans}`, import.meta.url)))))
+  const red = { r: 1, g: 0, b: 0 }
+  const paints = slotPaints([box({ id: 'a', fill: red, height: 40 }), box({ id: 'b' })], () => sans)
+  expect(paints).toEqual([{ page: 0, x: 0, y: 700, width: 100, height: 40, color: red, slotId: 'a' }])
+})
