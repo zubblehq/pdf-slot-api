@@ -7,6 +7,7 @@ import {
   PDFName,
   PDFPage,
   PDFRef,
+  type PDFFont,
   PDFStream,
   PDFString,
   degrees,
@@ -22,7 +23,8 @@ import type { EditorDocument, Slot } from '../document/types'
 import type { FontBytes, FontId } from '../fonts/registry'
 import { normalizeRotation, toUnrotatedPoint } from '../geometry/rotation'
 import { SPACED_TEXT_FEATURES, createFontMetrics } from '../layout/metrics'
-import { layoutText, slotLayout } from '../layout/wrap'
+import { layoutText, slotLayout, type PositionedLine } from '../layout/wrap'
+import { inlineBoxes, restoreOriginalContents, type InlineBox } from './inline'
 
 /** Fixed so identical input yields identical bytes. */
 const EPOCH = new Date(0)
@@ -199,7 +201,9 @@ export async function renderPdfIncremental(
  * context (an incremental update keeps them as history).
  */
 function stripSlotStreams(pdf: PDFDocument, page: PDFPage): PDFRef[] {
-  const removed: PDFRef[] = []
+  // A page whose own text an earlier render wrote values into gets its
+  // original content back first (see render/inline.ts).
+  const removed: PDFRef[] = restoreOriginalContents(pdf, page)
   const contents = page.node.normalizedEntries().Contents
   if (!contents) return removed
   for (let i = contents.size() - 1; i >= 0; i--) {
@@ -260,6 +264,10 @@ async function drawSlots(pdf: PDFDocument, slots: Slot[], fonts: FontBytes): Pro
   // cross-call cache would need invalidation nobody has asked for.
   const metrics = new Map<FontId, ReturnType<typeof createFontMetrics>>()
 
+  // Every box's font and lines first: the ones that can be written into
+  // their page's own text are (render/inline.ts), the rest drawn as before.
+  type Prepared = { slot: Slot; page: PDFPage; font: PDFFont; lines: PositionedLine[]; metrics: ReturnType<typeof createFontMetrics> }
+  const prepared: Prepared[] = []
   for (const slot of slots) {
     if (slot.text === '') continue
     const page = pages[slot.page]
@@ -284,6 +292,38 @@ async function drawSlots(pdf: PDFDocument, slots: Slot[], fonts: FontBytes): Pro
     }
 
     const lines = layoutText(slotLayout(slot, slot.text, slotMetrics), slotMetrics)
+    prepared.push({ slot, page, font, lines, metrics: slotMetrics })
+  }
+
+  // Written into the page's text where they can be (render/inline.ts);
+  // what cannot stays on the layer drawn below. A table's cells go in together (see render/inline.ts), keyed by table
+  // and page: the copies of a page each carry their own.
+  const inline = new Set<Slot>()
+  const byPage = new Map<PDFPage, { boxes: InlineBox[]; tables: Map<string, InlineBox[]> }>()
+  for (const p of prepared) {
+    const entry = byPage.get(p.page) ?? { boxes: [], tables: new Map<string, InlineBox[]>() }
+    byPage.set(p.page, entry)
+    const spacing = p.slot.letterSpacing ?? 0
+    const box: InlineBox = {
+      slot: p.slot,
+      lines: p.lines.filter((l) => l.text !== ''),
+      font: p.font,
+      measure: (t) => p.metrics.widthOfText(t, p.slot.size, spacing),
+    }
+    const hash = p.slot.id.indexOf('#')
+    if (hash < 0) entry.boxes.push(box)
+    else {
+      const tableId = p.slot.id.slice(0, hash)
+      entry.tables.set(tableId, [...(entry.tables.get(tableId) ?? []), box])
+    }
+  }
+  for (const [page, { boxes, tables }] of byPage) {
+    for (const box of inlineBoxes(pdf, page, boxes, [...tables.values()])) inline.add(box.slot)
+  }
+
+  for (const { slot, page, font, lines } of prepared) {
+    if (inline.has(slot)) continue
+    const spacing = slot.letterSpacing ?? 0
 
     // Slots (and so `lines`) are in the page's *displayed* space; the
     // content stream is in its unrotated user space. Map each baseline
