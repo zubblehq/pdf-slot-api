@@ -1,12 +1,31 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { PDFDocument, degrees } from '@cantoo/pdf-lib'
+import {
+  PDFArray,
+  PDFDocument,
+  PDFName,
+  PDFRawStream,
+  StandardFonts,
+  clip,
+  decodePDFRawStream,
+  degrees,
+  endPath,
+  popGraphicsState,
+  pushGraphicsState,
+  rectangle,
+  type PDFFont,
+  type PDFPage,
+} from '@cantoo/pdf-lib'
+import * as fontkit from 'fontkit'
 import { expect, test, vi } from 'vitest'
 import { readSourceStamp, renderPdf, renderPdfIncremental } from '../src/render/pdf.js'
 import { FONT_FILES, FONT_IDS, type FontBytes } from '../src/fonts/registry.js'
 import { normalizePdf } from '../src/document/normalize.js'
 import type { Slot } from '../src/document/types.js'
 import { createFontMetrics } from '../src/layout/metrics.js'
+import { layoutText, slotLayout } from '../src/layout/wrap.js'
+import { toUnrotatedPoint } from '../src/geometry/rotation.js'
+import { ORIGINAL_CONTENTS_KEY, pageBlanks, readDocumentText } from '../src/render/inline.js'
 import { extractContentStreamText, requireContentStreamText } from './helpers/content-stream.js'
 import { markedStreamsPerPage } from './helpers/marked-streams.js'
 
@@ -279,4 +298,176 @@ test('a copied page keeps its links, not its form fields', async () => {
   const out = await PDFDocument.load(await renderPdf(doc, [], fonts, { pageOrder: [0, 0] }))
   expect(out.getPage(0).node.Annots()?.size()).toBe(2)
   expect(out.getPage(1).node.Annots()?.size()).toBe(1)
+})
+
+// ---------------------------------------------------------------------------
+// Values written into the page's own text (render/inline.ts)
+// ---------------------------------------------------------------------------
+
+/** A page's text as its glyphs, in the order its content draws them. */
+async function pageGlyphs(bytes: Uint8Array, index = 0) {
+  // As the page is shown (turned by /Rotate), the way the render reads it.
+  return (await readDocumentText(bytes))[index]!
+}
+const textOf = async (bytes: Uint8Array, index = 0) => (await pageGlyphs(bytes, index)).glyphs.map((g) => g.char ?? '?').join('')
+const rewritten = async (bytes: Uint8Array, index = 0) =>
+  (await PDFDocument.load(bytes)).getPage(index).node.has(PDFName.of(ORIGINAL_CONTENTS_KEY))
+
+const LABEL = 'certain contract '
+const BLANK = '________________'
+/** A form line in an embedded font: a label, a blank, and words after it. */
+async function formDoc(draw?: (page: PDFPage, font: PDFFont) => void) {
+  const d = await PDFDocument.create()
+  d.registerFontkit(fontkit)
+  const font = await d.embedFont(fonts.serif, { subset: true })
+  const page = d.addPage([595.28, 841.89])
+  if (draw) draw(page, font)
+  else page.drawText(`${LABEL}${BLANK} dated`, { x: 50, y: 700, size: 10, font })
+  return { doc: await normalizePdf(await d.save(), 'form'), font }
+}
+const blankSlot = (font: PDFFont, over: Partial<Slot> = {}) => {
+  const start = 50 + font.widthOfTextAtSize(LABEL, 10)
+  return slot({ x: start + 2, y: 710, width: font.widthOfTextAtSize(BLANK, 10) - 4, text: 'XYZ123', size: 10, ...over })
+}
+
+test('a value is written into the page text at its blank, and the blank leaves the text', async () => {
+  const { doc, font } = await formDoc()
+  const out = await renderPdf(doc, [blankSlot(font)], fonts)
+  expect(await textOf(out)).toBe('certain contract XYZ123 dated')
+  expect(await rewritten(out)).toBe(true)
+  // Drawn on no layer of its own...
+  expect(await markedStreamsPerPage(out)).toEqual([0])
+  // ...and the underscores are drawn back as shapes, so the page looks the same.
+  const pdf = await PDFDocument.load(out)
+  const contents = pdf.getPage(0).node.Contents() as PDFArray
+  const last = pdf.context.lookup(contents.get(contents.size() - 1)) as PDFRawStream
+  expect(Buffer.from(decodePDFRawStream(last).decode()).toString('latin1')).toMatch(/^q .* h f Q$/m)
+})
+
+test('a value written in lands where the layer draws it, and nothing after it moves', async () => {
+  const { doc, font } = await formDoc()
+  const box = blankSlot(font)
+  const before = await pageGlyphs(doc.source)
+  const after = await pageGlyphs(await renderPdf(doc, [box], fonts))
+  const metrics = createFontMetrics(fonts.sans)
+  const [line] = layoutText(slotLayout(box, box.text, metrics), metrics)
+  const value = after.glyphs.find((g) => g.char === 'X')!
+  expect(value.x0).toBeCloseTo(line!.x, 4)
+  expect(value.baseline).toBeCloseTo(line!.baselineY, 4)
+  const dated = (t: typeof before) => t.glyphs.filter((g) => 'dated'.includes(g.char ?? '#')).slice(-5).map((g) => g.x0)
+  dated(after).forEach((x, k) => expect(x).toBeCloseTo(dated(before)[k]!, 6))
+})
+
+test('a box with nothing printed on its line stays on the layer', async () => {
+  const { doc, font } = await formDoc()
+  const out = await renderPdf(doc, [blankSlot(font, { y: 400 })], fonts)
+  expect(await rewritten(out)).toBe(false)
+  expect(await markedStreamsPerPage(out)).toEqual([1])
+})
+
+test('a page shown turned (a landscape page that is a portrait one turned 90°) is read as it is shown', async () => {
+  const d = await PDFDocument.create()
+  d.registerFontkit(fontkit)
+  const font = await d.embedFont(fonts.serif, { subset: true })
+  const page = d.addPage([612, 792])
+  page.setRotation(degrees(90))
+  // Drawn as a landscape form's line: upright once the page is turned.
+  const at = toUnrotatedPoint({ x: 50, y: 500 }, { width: 612, height: 792 }, 90)
+  page.drawText(`${LABEL}${BLANK} dated`, { x: at.x, y: at.y, size: 10, font, rotate: degrees(90) })
+  const doc = await normalizePdf(await d.save(), 'turned')
+  const [text] = await readDocumentText(doc.source)
+  expect(pageBlanks(text!)).toHaveLength(1)
+  const box = slot({ x: 50 + font.widthOfTextAtSize(LABEL, 10) + 2, y: 510, width: font.widthOfTextAtSize(BLANK, 10) - 4, text: 'XYZ123', size: 10 })
+  const out = await renderPdf(doc, [box], fonts)
+  expect(await rewritten(out)).toBe(true)
+  expect(await textOf(out)).toBe('certain contract XYZ123 dated')
+})
+
+test('rendering again, from scratch or as an increment, writes the new value once into the original text', async () => {
+  const { doc, font } = await formDoc()
+  const first = await renderPdf(doc, [blankSlot(font)], fonts)
+  const again = await renderPdf({ ...doc, source: first }, [blankSlot(font, { text: 'ABC' })], fonts)
+  expect(await textOf(again)).toBe('certain contract ABC dated')
+  const inc = await renderPdfIncremental(await renderPdfIncremental(first, [blankSlot(font, { text: 'ONE' })], fonts), [blankSlot(font, { text: 'TWO' })], fonts)
+  expect(await textOf(inc)).toBe('certain contract TWO dated')
+  // Emptied, the page's text is the original again.
+  const cleared = await renderPdf({ ...doc, source: first }, [], fonts)
+  expect(await rewritten(cleared)).toBe(false)
+  expect(await textOf(cleared)).toBe(`${LABEL}${BLANK} dated`)
+})
+
+test('a label the page clips gets its value after the clipped block, where it shows', async () => {
+  const { doc } = await formDoc((page, font) => {
+    page.pushOperators(pushGraphicsState(), rectangle(40, 690, 80, 25), clip(), endPath())
+    page.drawText('Total', { x: 50, y: 700, size: 10, font })
+    page.pushOperators(popGraphicsState())
+    page.drawText('Signed', { x: 50, y: 600, size: 10, font })
+  })
+  const out = await renderPdf(doc, [slot({ x: 150, y: 710, width: 100, text: 'VALUE', size: 10 })], fonts)
+  expect(await textOf(out)).toBe('TotalVALUESigned')
+  const text = await pageGlyphs(out)
+  const value = text.glyphs.find((g) => g.char === 'V')!
+  expect(text.states[value.op]!.clips).toEqual([])
+})
+
+test('underscores in a font the file does not carry stay, with the value before them', async () => {
+  const d = await PDFDocument.create()
+  const helvetica = await d.embedFont(StandardFonts.Helvetica)
+  d.addPage([595.28, 841.89]).drawText('Name ________ end', { x: 50, y: 700, size: 10, font: helvetica })
+  const doc = await normalizePdf(await d.save(), 'std')
+  const x = 50 + helvetica.widthOfTextAtSize('Name ', 10)
+  const out = await renderPdf(doc, [slot({ x: x + 2, y: 710, width: 40, text: 'Ann', size: 10 })], fonts)
+  expect(await textOf(out)).toBe('Name Ann________ end')
+})
+
+test('each copy of a page gets its own value written into its own text', async () => {
+  const { doc, font } = await formDoc()
+  const out = await renderPdf(doc, [blankSlot(font, { text: 'ONE' }), blankSlot(font, { id: 's2', page: 1, text: 'TWO' })], fonts, { pageOrder: [0, 0] })
+  expect(await textOf(out, 0)).toBe('certain contract ONE dated')
+  expect(await textOf(out, 1)).toBe('certain contract TWO dated')
+})
+
+test('the blank is taken out in the browser too, where there is no Node Buffer', async () => {
+  const { doc, font } = await formDoc()
+  const saved = globalThis.Buffer
+  let out: Uint8Array
+  try {
+    ;(globalThis as { Buffer?: unknown }).Buffer = undefined
+    out = await renderPdf(doc, [blankSlot(font)], fonts)
+  } finally {
+    globalThis.Buffer = saved
+  }
+  expect(await textOf(out)).toBe('certain contract XYZ123 dated')
+})
+
+test('the editor is told where the blanks are', async () => {
+  const { doc, font } = await formDoc()
+  const [page] = await readDocumentText(doc.source)
+  const blanks = pageBlanks(page!)
+  expect(blanks).toHaveLength(1)
+  expect(blanks[0]!.x).toBeCloseTo(50 + font.widthOfTextAtSize(LABEL, 10), 3)
+  expect(blanks[0]!.x1).toBeCloseTo(50 + font.widthOfTextAtSize(LABEL + BLANK, 10), 3)
+  expect(blanks[0]!.baseline).toBeCloseTo(700, 3)
+})
+
+test("a table's values are written in after its printed headings, row by row", async () => {
+  const { doc } = await formDoc((page, font) => {
+    page.drawText('Company', { x: 50, y: 700, size: 10, font })
+    page.drawText('Amount', { x: 200, y: 700, size: 10, font })
+    page.drawText('Signed', { x: 50, y: 500, size: 10, font })
+  })
+  const cell = (id: string, x: number, y: number, text: string) => slot({ id, x, y, width: 100, text, size: 10 })
+  const out = await renderPdf(
+    doc,
+    [
+      // Given out of order: the second row first, a row's right cell before its left.
+      cell('t1#2:b', 200, 670, '$20'),
+      cell('t1#2:a', 50, 670, 'Beta'),
+      cell('t1#1:b', 200, 690, '$10'),
+      cell('t1#1:a', 50, 690, 'Acme'),
+    ],
+    fonts,
+  )
+  expect(await textOf(out)).toBe('CompanyAmountAcme$10Beta$20Signed')
+  expect(await markedStreamsPerPage(out)).toEqual([0])
 })
